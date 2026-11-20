@@ -5,24 +5,18 @@ import asyncio
 import contextlib
 import logging
 import uvicorn
-from mcp.server import Server
-from mcp.server.sse import SseServerTransport
-from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
-from mcp.shared.exceptions import MCPError
-from mcp.types import CallToolRequestParams, CallToolResult, ListToolsResult, TextContent, Tool
+from mcp.server.transport_security import TransportSecuritySettings
 from mcp_server_opensearch.client_context import ClientNameMiddleware
-from mcp_server_opensearch.clusters_information import load_clusters_from_yaml
-from mcp_server_opensearch.global_state import set_config_file_path, set_mode, set_profile
-from mcp_server_opensearch.server_instructions import get_server_instructions
+from mcp_server_opensearch.mcp_server import OpenSearchMCPServer
+from mcp_server_opensearch.server_factory import build_server, prepare_enabled_tools
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import Response
-from starlette.routing import Mount, Route
+from starlette.routing import BaseRoute, Mount, Route
 from starlette.types import Receive, Scope, Send
-from tools.config import apply_custom_tool_config
-from tools.tool_filter import get_tools
-from tools.tool_generator import generate_tools_from_openapi
-from tools.tools import TOOL_REGISTRY
+
+# Not used here: the characterization harness checks this module is bound to the registry.
+from tools.tools import TOOL_REGISTRY  # noqa: F401
 from typing import AsyncIterator
 
 
@@ -31,78 +25,11 @@ async def create_mcp_server(
     profile: str = '',
     config_file_path: str = '',
     cli_tool_overrides: dict | None = None,
-) -> Server:
+) -> OpenSearchMCPServer:
     """Create and configure the MCP server instance."""
-    # Set the global mode
-    set_mode(mode)
-
-    # Set the global profile if provided
-    if profile:
-        set_profile(profile)
-
-    # Set the global config file path
-    if config_file_path:
-        set_config_file_path(config_file_path)
-
-    # Load clusters from YAML file
-    if mode == 'multi':
-        await load_clusters_from_yaml(config_file_path)
-
-    # Call tool generator
-    await generate_tools_from_openapi()
-    # Apply custom tool config (custom name and description)
-    customized_registry = apply_custom_tool_config(
-        TOOL_REGISTRY, config_file_path, cli_tool_overrides or {}
+    return build_server(
+        await prepare_enabled_tools(mode, profile, config_file_path, cli_tool_overrides)
     )
-    # Get enabled tools (tool filter)
-    enabled_tools = await get_tools(
-        tool_registry=customized_registry, config_file_path=config_file_path
-    )
-    logging.info(f'Enabled tools: {list(enabled_tools.keys())}')
-
-    async def _list_tools(ctx, params) -> ListToolsResult:
-        tools = []
-        for tool_name, tool_info in enabled_tools.items():
-            tools.append(
-                Tool(
-                    name=tool_info.get('display_name', tool_name),
-                    description=tool_info['description'],
-                    input_schema=tool_info['input_schema'],
-                )
-            )
-        return ListToolsResult(tools=tools)
-
-    async def _call_tool(ctx, params: CallToolRequestParams) -> CallToolResult:
-        from mcp_server_opensearch.client_context import request_context_var
-        from mcp_server_opensearch.tool_executor import _build_call_tool_result, execute_tool
-
-        token = request_context_var.set(ctx.request)
-        try:
-            return await execute_tool(params.name, params.arguments or {}, enabled_tools)
-        except MCPError:
-            raise
-        except Exception as e:
-            return _build_call_tool_result(
-                [
-                    TextContent(
-                        type='text',
-                        text=str(e),
-                    )
-                ],
-                is_error=True,
-            )
-        finally:
-            request_context_var.reset(token)
-
-    # Server instructions guide the LLM on dynamic connection params (single mode only)
-    server = Server(
-        'opensearch-mcp-server',
-        instructions=get_server_instructions(),
-        on_list_tools=_list_tools,
-        on_call_tool=_call_tool,
-    )
-
-    return server
 
 
 class _ASGIApp:
@@ -115,35 +42,42 @@ class _ASGIApp:
         await self._handler(scope, receive, send)
 
 
+# No DNS-rebinding protection, as before: a foreign Host or Origin is served like any other.
+# MCPServer's apps turn the protection on by themselves when the host is 127.0.0.1.
+_NO_DNS_REBINDING_PROTECTION = TransportSecuritySettings(enable_dns_rebinding_protection=False)
+
+
+def _route_at(routes: list[BaseRoute], kind: type, path: str) -> Route | Mount:
+    """The one route of type ``kind`` at ``path`` in ``routes``."""
+    matches = [r for r in routes if isinstance(r, kind) and r.path == path]
+    if len(matches) != 1:
+        raise RuntimeError(f'expected one {kind.__name__} at {path!r}, found {len(matches)}')
+    return matches[0]
+
+
 class MCPStarletteApp:
     """Starlette application wrapper for the MCP server."""
 
-    def __init__(self, mcp_server: Server, stateless: bool = True):
+    def __init__(self, mcp_server: OpenSearchMCPServer, stateless: bool = True):
         """Initialize the MCP Starlette application."""
         self.mcp_server = mcp_server
-        self.sse = SseServerTransport('/messages/')
-        self.session_manager = StreamableHTTPSessionManager(
-            app=self.mcp_server,
-            event_store=None,
+        # MCPServer's own apps are not mounted (they would answer '/mcp/' with 307 and have no
+        # '/health'): only their session manager and SSE routes go into create_app's table.
+        mcp_server.streamable_http_app(
+            stateless_http=stateless,
             json_response=False,
-            stateless=stateless,
+            transport_security=_NO_DNS_REBINDING_PROTECTION,
         )
-
-    async def handle_sse(self, request: Request) -> Response:
-        """Handle SSE connection requests."""
-        async with self.sse.connect_sse(
-            request.scope,
-            request.receive,
-            request._send,
-        ) as (read_stream, write_stream):
-            await self.mcp_server.run(
-                read_stream,
-                write_stream,
-                self.mcp_server.create_initialization_options(),
-            )
-
-        # Done to prevent 'NoneType' errors. For more details: https://github.com/modelcontextprotocol/python-sdk/blob/main/src/mcp/server/sse.py#L33-L37
-        return Response()
+        self.session_manager = mcp_server.session_manager
+        # GET '/sse' (runs the server over the event stream) and the '/messages/' Mount, picked
+        # by path so any other route sse_app adds is left out.
+        sse_routes = mcp_server.sse_app(
+            message_path='/messages/',
+            transport_security=_NO_DNS_REBINDING_PROTECTION,
+        ).routes
+        self.sse_route = _route_at(sse_routes, Route, '/sse')
+        # A Mount keeps its path without the trailing slash.
+        self.messages_mount = _route_at(sse_routes, Mount, '/messages')
 
     async def handle_health(self, request: Request) -> Response:
         """Handle health check requests."""
@@ -180,9 +114,9 @@ class MCPStarletteApp:
         streamable_http_app = _ASGIApp(self.handle_streamable_http)
         app = Starlette(
             routes=[
-                Route('/sse', endpoint=self.handle_sse, methods=['GET']),
+                self.sse_route,
                 Route('/health', endpoint=self.handle_health, methods=['GET']),
-                Mount('/messages/', app=self.sse.handle_post_message),
+                self.messages_mount,
                 Route('/mcp', endpoint=streamable_http_app),
                 Mount('/mcp', app=streamable_http_app),
             ],

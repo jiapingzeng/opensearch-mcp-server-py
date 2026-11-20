@@ -252,6 +252,13 @@ Each migration step adds one line here.
 
 | Step | Visible change | Characterization |
 |------|----------------|------------------|
+| shared server factory (still the low-level Server) | None | 760 passed, 0 skipped, every golden unchanged |
+| OpenSearchMCPServer on MCPServer (tools, call_tool, capabilities, request context) | None | 760 passed, 0 skipped, every golden unchanged |
+| tools/list keeps duplicate listed names (fix to step 16) | None (restores the c71570c listing) | 766 passed, 0 skipped, every existing golden unchanged |
+| stdio transport on MCPServer | None | 766 passed, 0 skipped, every golden unchanged |
+| SSE and streamable HTTP on MCPServer | None | 766 passed, 0 skipped, every golden unchanged |
+| request context and auth headers on MCPServer, verification and cleanup | None | 766 passed, 0 skipped, every golden unchanged |
+| Remove the remaining low-level Server path | None | 766 passed, 0 skipped, every golden unchanged |
 
 ## Known, unchanged
 

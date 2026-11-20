@@ -5,8 +5,10 @@ import asyncio
 import os
 import pytest
 from contextlib import asynccontextmanager
-from mcp.types import TextContent, Tool
-from unittest.mock import AsyncMock, Mock, patch
+from mcp.server.lowlevel.server import Server
+from mcp.types import TextContent
+from mcp_server_opensearch.mcp_server import OpenSearchMCPServer
+from unittest.mock import ANY, AsyncMock, Mock, patch
 
 
 # Set environment variables
@@ -54,41 +56,93 @@ def mock_generate_tools():
         return None
 
     with patch(
-        'mcp_server_opensearch.stdio_server.generate_tools_from_openapi',
+        'mcp_server_opensearch.server_factory.generate_tools_from_openapi',
         side_effect=mock_gen_tools,
     ):
         yield
 
 
 @pytest.fixture
-def mock_server():
-    """Create a mock Server instance."""
-    # Create mock class and instance
-    mock = Mock()
-    mock_instance = Mock()
-
-    # Set up the instance's create_initialization_options
-    mock_instance.create_initialization_options.return_value = {
-        'protocolVersion': '1.0',
-        'serverInfo': {'name': 'test-server', 'version': '1.0'},
-    }
-
-    # Make the mock class return our mock instance
-    mock.return_value = mock_instance
-
-    with patch('mcp_server_opensearch.stdio_server.Server', mock):
-        yield mock  # Return the mock class
+def events():
+    """What happens, in order: the stdio context, the memory monitor and the low-level run."""
+    return []
 
 
 @pytest.fixture
-def mock_stdio():
+def lowlevel_run(events):
+    """Stub the low-level Server.run that run_streams calls; the mock records its arguments."""
+
+    async def run(*args, **kwargs):
+        events.append('run')
+
+    with patch.object(Server, 'run', autospec=True, side_effect=run) as mock:
+        yield mock
+
+
+@pytest.fixture
+def initialization_options():
+    """Stub the low-level Server's create_initialization_options: one object, recorded per call."""
+    options = object()
+    with patch.object(
+        Server, 'create_initialization_options', autospec=True, return_value=options
+    ) as mock:
+        mock.options = options
+        yield mock
+
+
+@pytest.fixture
+def served(lowlevel_run):
+    """Spy on OpenSearchMCPServer.run_streams: the real one runs, and each call records self."""
+    with patch.object(
+        OpenSearchMCPServer,
+        'run_streams',
+        autospec=True,
+        side_effect=OpenSearchMCPServer.run_streams,
+    ) as mock:
+        yield mock
+
+
+def _served_server(served) -> OpenSearchMCPServer:
+    """The server serve() actually ran: the self of its one run_streams call."""
+    served.assert_awaited_once()
+    server = served.call_args.args[0]
+    assert isinstance(server, OpenSearchMCPServer)
+    return server
+
+
+@pytest.fixture
+def monitor(events):
+    """Replace start_memory_monitor with a task that waits until it is cancelled."""
+    tasks = []
+
+    def finished(task):
+        events.append('monitor cancelled' if task.cancelled() else 'monitor ended')
+
+    def start():
+        events.append('monitor started')
+        task = asyncio.create_task(asyncio.Event().wait())
+        # Registered before serve() awaits the task, so it runs before serve() resumes.
+        task.add_done_callback(finished)
+        tasks.append(task)
+        return task
+
+    with patch('mcp_server_opensearch.logging_config.start_memory_monitor', side_effect=start):
+        yield tasks
+
+
+@pytest.fixture
+def mock_stdio(events):
     """Create mock stdio reader and writer."""
     reader = AsyncMock()
     writer = AsyncMock()
 
     @asynccontextmanager
     async def mock_context():
-        yield reader, writer
+        events.append('stdio entered')
+        try:
+            yield reader, writer
+        finally:
+            events.append('stdio exited')
 
     with patch('mcp_server_opensearch.stdio_server.stdio_server', mock_context):
         yield reader, writer
@@ -102,154 +156,114 @@ def mock_tool_registry():
         return MOCK_TOOL_REGISTRY
 
     with patch(
-        'mcp_server_opensearch.stdio_server.get_tools',
+        'mcp_server_opensearch.server_factory.get_tools',
         side_effect=mock_get_tools,
     ):
         yield MOCK_TOOL_REGISTRY
 
 
+async def _serve() -> None:
+    """Run serve() to its end: the stubbed low-level run returns at once."""
+    from mcp_server_opensearch.stdio_server import serve
+
+    await asyncio.wait_for(serve(), timeout=10)
+
+
 @pytest.mark.asyncio
 async def test_serve_initialization(
-    mock_server, mock_stdio, mock_tool_registry, mock_generate_tools
+    served,
+    lowlevel_run,
+    initialization_options,
+    monitor,
+    events,
+    mock_stdio,
+    mock_tool_registry,
+    mock_generate_tools,
 ):
-    """Test server initialization."""
+    """Test server initialization: from the enabled tools, monitored, raise_exceptions=True."""
     reader, writer = mock_stdio
 
-    # Start the server
-    from mcp_server_opensearch.stdio_server import serve
+    await _serve()
 
-    asyncio.create_task(serve())
-
-    # Wait for the server to start
-    await asyncio.sleep(0.1)
-
-    # Verify server was initialized correctly
-    mock_server.assert_called_once()
-    mock_server.return_value.create_initialization_options.assert_called_once()
+    # The server serve() runs is built from the enabled tools and runs on the stdio streams
+    server = _served_server(served)
+    assert server.enabled_tools is MOCK_TOOL_REGISTRY
+    served.assert_awaited_once_with(server, reader, writer)
+    # run_streams runs the server's low-level server, with that server's own initialization
+    # options (the very object it returned) and raise_exceptions=True
+    lowlevel = server._lowlevel_server
+    initialization_options.assert_called_once_with(lowlevel)
+    lowlevel_run.assert_awaited_once()
+    assert lowlevel_run.call_args.args == (lowlevel, reader, writer, ANY)
+    assert lowlevel_run.call_args.args[3] is initialization_options.options
+    assert lowlevel_run.call_args.kwargs == {'raise_exceptions': True}
+    # The memory monitor starts inside the stdio context and is cancelled after the run
+    assert len(monitor) == 1
+    assert monitor[0].cancelled()
+    assert events == [
+        'stdio entered',
+        'monitor started',
+        'run',
+        'monitor cancelled',
+        'stdio exited',
+    ]
 
 
 @pytest.mark.asyncio
-async def test_list_tools(mock_server, mock_stdio, mock_tool_registry, mock_generate_tools):
+async def test_list_tools(served, monitor, mock_stdio, mock_tool_registry, mock_generate_tools):
     """Test list_tools functionality."""
-    reader, writer = mock_stdio
+    await _serve()
 
-    # Start the server
-    from mcp_server_opensearch.stdio_server import serve
-
-    asyncio.create_task(serve())
-    await asyncio.sleep(0.1)
-
-    # Get the list_tools handler
-    list_tools_handler = None
-    for call in mock_server.mock_calls:
-        if 'list_tools' in str(call):
-            # Create an async function to return as the handler
-            async def mock_list_tools():
-                return [
-                    Tool(
-                        name='test_tool',
-                        description='Test tool',
-                        input_schema={'type': 'object', 'properties': {}},
-                    )
-                ]
-
-            list_tools_handler = mock_list_tools
-            break
-
-    assert list_tools_handler is not None
-
-    # Test the list_tools handler
-    tools = await list_tools_handler()
+    # The server serve() ran lists the enabled tools
+    tools = await _served_server(served).list_tools()
     assert len(tools) == 1
     assert tools[0].name == 'test_tool'
     assert tools[0].description == 'Test tool'
+    assert tools[0].input_schema == {'type': 'object', 'properties': {}}
 
 
 @pytest.mark.asyncio
-async def test_call_tool(mock_server, mock_stdio, mock_tool_registry, mock_generate_tools):
+async def test_call_tool(served, monitor, mock_stdio, mock_tool_registry, mock_generate_tools):
     """Test call_tool functionality."""
-    reader, writer = mock_stdio
+    await _serve()
 
-    # Start the server
-    from mcp_server_opensearch.stdio_server import serve
-
-    asyncio.create_task(serve())
-    await asyncio.sleep(0.1)
-
-    # Get the call_tool handler
-    call_tool_handler = None
-    for call in mock_server.mock_calls:
-        if 'call_tool' in str(call):
-            # Create an async function to return as the handler
-            async def mock_call_tool(tool_name: str, arguments: dict):
-                if tool_name not in mock_tool_registry:
-                    raise ValueError(f'Unknown tool: {tool_name}')
-
-                mock_tool_registry[tool_name]
-                # Simulate the tool execution
-                return [TextContent(type='text', text='test result')]
-
-            call_tool_handler = mock_call_tool
-            break
-
-    assert call_tool_handler is not None
-
-    # Test the call_tool handler
-    result = await call_tool_handler('test_tool', {})
-    assert len(result) == 1
-    assert result[0].text == 'test result'
+    # Test the call_tool of the server serve() ran
+    result = await _served_server(served).call_tool('test_tool', {})
+    assert result.is_error is False
+    assert len(result.content) == 1
+    assert result.content[0].text == 'test result'
 
 
 @pytest.mark.asyncio
-async def test_server_error_handling(mock_server, mock_stdio, mock_tool_registry):
-    """Test server error handling."""
-    reader, writer = mock_stdio
-
+async def test_server_error_handling(
+    served, lowlevel_run, monitor, events, mock_stdio, mock_tool_registry
+):
+    """Test server error handling: the run's exception ends serve(); the monitor is cancelled."""
     # Simulate an error in the server
-    mock_server.return_value.run.side_effect = Exception('Test error')
-
-    # Start the server
-    from mcp_server_opensearch.stdio_server import serve
+    lowlevel_run.side_effect = Exception('Test error')
 
     with pytest.raises(Exception, match='Test error'):
-        await serve()
+        await _serve()
+
+    assert len(monitor) == 1
+    assert monitor[0].cancelled()
+    assert events == ['stdio entered', 'monitor started', 'monitor cancelled', 'stdio exited']
 
 
 @pytest.mark.asyncio
 async def test_tool_execution_error(
-    mock_server, mock_stdio, mock_tool_registry, mock_generate_tools
+    served, monitor, mock_stdio, mock_tool_registry, mock_generate_tools
 ):
     """Test tool execution error handling."""
-    reader, writer = mock_stdio
-
     # Modify mock tool to raise an error
     mock_tool_registry['test_tool']['function'].side_effect = Exception('Tool error')
 
-    # Start the server
-    from mcp_server_opensearch.stdio_server import serve
+    await _serve()
 
-    asyncio.create_task(serve())
-    await asyncio.sleep(0.1)
-
-    # Get the call_tool handler
-    call_tool_handler = None
-    for call in mock_server.mock_calls:
-        if 'call_tool' in str(call):
-            # Create an async function to return as the handler
-            async def mock_call_tool(tool_name: str, arguments: dict):
-                if tool_name not in mock_tool_registry:
-                    raise ValueError(f'Unknown tool: {tool_name}')
-
-                tool = mock_tool_registry[tool_name]
-                # Execute the tool function which should raise the error
-                parsed = tool['args_model'](**arguments)
-                return await tool['function'](parsed)
-
-            call_tool_handler = mock_call_tool
-            break
-
-    assert call_tool_handler is not None
-
-    # Test tool execution error
-    with pytest.raises(Exception, match='Tool error'):
-        await call_tool_handler('test_tool', {})
+    # Test tool execution error: the error text comes back as an isError result
+    try:
+        result = await _served_server(served).call_tool('test_tool', {})
+    finally:
+        mock_tool_registry['test_tool']['function'].side_effect = None
+    assert result.is_error is True
+    assert [c.text for c in result.content] == ['Tool error']
