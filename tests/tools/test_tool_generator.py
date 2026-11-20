@@ -5,6 +5,7 @@ import pytest
 import yaml
 from mcp.types import TextContent
 from pydantic import BaseModel
+from typing import Any, Optional
 from unittest.mock import AsyncMock, Mock, patch
 
 
@@ -300,3 +301,273 @@ class TestToolGenerator:
         assert 'input_schema' in result['ClusterHealthTool']
         assert 'function' in result['ClusterHealthTool']
         assert 'args_model' in result['ClusterHealthTool']
+
+    @pytest.mark.asyncio
+    async def test_generate_tools_from_openapi_fetch_failure_logs_not_stdout(self, capsys, caplog):
+        """A failed spec fetch is logged at ERROR, nothing reaches stdout, registry unchanged.
+
+        On stdio, stdout is the JSON-RPC stream, so the failure must go to the log.
+        """
+        existing_tool = {'description': 'Existing tool'}
+        mock_registry = {'ExistingTool': existing_tool}
+        before = dict(mock_registry)
+
+        with (
+            patch(
+                'tools.tool_generator.fetch_github_spec',
+                AsyncMock(side_effect=RuntimeError('cannot connect to host')),
+            ),
+            patch('tools.tool_generator.TOOL_REGISTRY', mock_registry),
+            caplog.at_level('ERROR', logger='tools.tool_generator'),
+        ):
+            result = await self.generate_tools_from_openapi()
+
+        # Nothing is written to stdout
+        assert capsys.readouterr().out == ''
+
+        # The error is logged at ERROR with the same text the print used
+        records = [r for r in caplog.records if r.name == 'tools.tool_generator']
+        assert [(r.levelname, r.getMessage()) for r in records] == [
+            ('ERROR', 'Error generating tools: cannot connect to host')
+        ]
+
+        # The registry is returned unchanged
+        assert result is mock_registry
+        assert result == before
+        assert result['ExistingTool'] is existing_tool
+
+
+class TestGeneratedToolQueryParams:
+    """Query parameters a generated tool sends to OpenSearch."""
+
+    # One endpoint with a required path parameter and typed optional query parameters.
+    ENDPOINTS = [
+        {
+            'path': '/{index}/_count',
+            'method': 'get',
+            'details': {
+                'description': 'Returns count of documents',
+                'x-operation-group': 'count',
+                'parameters': [
+                    {'name': 'allow_no_indices', 'in': 'query', 'schema': {'type': 'boolean'}},
+                    {'name': 'min_score', 'in': 'query', 'schema': {'type': 'number'}},
+                    {'name': 'terminate_after', 'in': 'query', 'schema': {'type': 'integer'}},
+                    {'name': 'q', 'in': 'query', 'schema': {'type': 'string'}},
+                    {'name': 'routing', 'in': 'query', 'schema': {'type': 'string'}},
+                ],
+                'requestBody': {'content': {'application/json': {'schema': {}}}},
+            },
+        }
+    ]
+
+    def setup_method(self):
+        from tools.tool_generator import generate_tool_from_group
+
+        self.tool = generate_tool_from_group('Count', self.ENDPOINTS)
+        self.mock_client = Mock()
+        self.mock_client.transport.perform_request = AsyncMock(return_value={'count': 0})
+
+    async def call(self, params: BaseModel) -> dict:
+        """Run the generated tool function; return the kwargs of its one perform_request."""
+        from contextlib import asynccontextmanager
+
+        @asynccontextmanager
+        async def fake_get_opensearch_client(args):
+            yield self.mock_client
+
+        with (
+            patch('opensearch.client.get_opensearch_client', fake_get_opensearch_client),
+            patch('tools.tool_generator.check_tool_compatibility', AsyncMock()),
+        ):
+            result = await self.tool['function'](params)
+
+        assert result == [TextContent(type='text', text='{"count": 0}')]
+        self.mock_client.transport.perform_request.assert_awaited_once()
+        return self.mock_client.transport.perform_request.await_args.kwargs
+
+    @pytest.mark.asyncio
+    async def test_required_arguments_only_sends_no_none_query_param(self):
+        """Step 1 reproduction: with only the required arguments, no query parameter is None."""
+        params = self.tool['args_model'](opensearch_cluster_name='', index='logs')
+
+        sent = await self.call(params)
+
+        assert None not in sent['params'].values()
+        assert sent == {'method': 'GET', 'url': '/logs/_count', 'params': {}, 'body': None}
+
+    @pytest.mark.asyncio
+    async def test_false_zero_and_empty_values_are_still_sent(self):
+        """A parameter set to False or 0 (or '', [], {}) is still sent as it is today."""
+
+        # The generated model types every query parameter as str; a subclass lets the
+        # caller pass the falsy non-None values that must not be dropped with None.
+        class TypedCountArgs(self.tool['args_model']):
+            allow_no_indices: Optional[bool] = None
+            min_score: Optional[float] = None
+            terminate_after: Optional[int] = None
+            routing: Any = None
+
+        params = TypedCountArgs(
+            opensearch_cluster_name='',
+            index='logs',
+            allow_no_indices=False,
+            min_score=0.0,
+            terminate_after=0,
+            q='',
+            routing=[],
+        )
+
+        sent = await self.call(params)
+
+        assert sent['params'] == {
+            'allow_no_indices': False,
+            'min_score': 0.0,
+            'terminate_after': 0,
+            'q': '',
+            'routing': [],
+        }
+
+        # An empty dict is kept too.
+        self.mock_client.transport.perform_request.reset_mock()
+        sent = await self.call(
+            TypedCountArgs(opensearch_cluster_name='', index='logs', routing={})
+        )
+        assert sent['params'] == {'routing': {}}
+
+    @pytest.mark.asyncio
+    async def test_parameter_set_by_caller_is_sent_with_its_value(self):
+        """A parameter the caller set is still sent with its value; the omitted ones are not."""
+        params = self.tool['args_model'](
+            opensearch_cluster_name='', index='logs', q='level:error', routing='shard-1'
+        )
+
+        sent = await self.call(params)
+
+        assert sent == {
+            'method': 'GET',
+            'url': '/logs/_count',
+            'params': {'q': 'level:error', 'routing': 'shard-1'},
+            'body': None,
+        }
+
+
+class TestGeneratedToolTimeoutParam:
+    """A generated tool's `timeout` argument is OpenSearch's query parameter.
+
+    The call goes through a real opensearch-py client and transport, configured with a
+    client timeout as the server configures it, down to a connection that records what it
+    receives.
+    """
+
+    ENDPOINTS = [
+        {
+            'path': '/_cluster/health',
+            'method': 'get',
+            'details': {
+                'description': 'Returns cluster health',
+                'x-operation-group': 'cluster.health',
+                'parameters': [
+                    {'name': 'timeout', 'in': 'query', 'schema': {'type': 'string'}},
+                    {'name': 'level', 'in': 'query', 'schema': {'type': 'string'}},
+                ],
+            },
+        }
+    ]
+    CONFIGURED_TIMEOUT = 30
+
+    def setup_method(self):
+        from tools.tool_generator import generate_tool_from_group
+
+        self.tool = generate_tool_from_group('ClusterHealth', self.ENDPOINTS)
+
+    async def call(self, **arguments) -> tuple[dict, dict]:
+        """Run the tool; return the transport call's kwargs and what the connection got."""
+        from contextlib import asynccontextmanager
+        from opensearchpy import AsyncOpenSearch
+        from opensearchpy._async.http_aiohttp import AsyncConnection
+
+        received = []
+
+        class RecordingConnection(AsyncConnection):
+            async def perform_request(
+                self, method, url, params=None, body=None, timeout=None, ignore=(), headers=None
+            ):
+                received.append(
+                    {
+                        'method': method,
+                        'url': url,
+                        'params': dict(params or {}),
+                        'body': body,
+                        'timeout': timeout,
+                        'configured_timeout': self.timeout,
+                    }
+                )
+                return 200, {'content-type': 'application/json'}, '{"status": "green"}'
+
+            async def close(self):
+                pass
+
+        client = AsyncOpenSearch(
+            hosts=['http://localhost:9200'],
+            connection_class=RecordingConnection,
+            timeout=self.CONFIGURED_TIMEOUT,
+        )
+        spy = AsyncMock(wraps=client.transport.perform_request)
+
+        @asynccontextmanager
+        async def fake_get_opensearch_client(args):
+            yield client
+
+        try:
+            with (
+                patch.object(client.transport, 'perform_request', spy),
+                patch('opensearch.client.get_opensearch_client', fake_get_opensearch_client),
+                patch('tools.tool_generator.check_tool_compatibility', AsyncMock()),
+            ):
+                result = await self.tool['function'](
+                    self.tool['args_model'](opensearch_cluster_name='', **arguments)
+                )
+        finally:
+            await client.close()
+
+        assert result == [TextContent(type='text', text='{"status": "green"}')]
+        spy.assert_awaited_once()
+        assert len(received) == 1
+        return spy.await_args.kwargs, received[0]
+
+    @pytest.mark.asyncio
+    async def test_caller_timeout_is_sent_as_query_parameter(self):
+        """Step 1 reproduction: a caller's `timeout: '5s'` reaches OpenSearch in the query."""
+        _, received = await self.call(timeout='5s')
+
+        assert received['url'] == '/_cluster/health'
+        assert received['params'] == {'timeout': '5s'}
+
+    @pytest.mark.asyncio
+    async def test_caller_timeout_leaves_the_client_timeout_configured(self):
+        """The request timeout the connection gets is the client's configured one, not '5s'."""
+        _, received = await self.call(timeout='5s', level='indices')
+
+        assert received['timeout'] == self.CONFIGURED_TIMEOUT
+        assert received['configured_timeout'] == self.CONFIGURED_TIMEOUT
+        assert received['params'] == {'timeout': '5s', 'level': 'indices'}
+
+    @pytest.mark.asyncio
+    async def test_call_without_timeout_is_unchanged(self):
+        """Without `timeout`, the transport call and the request are as before the fix."""
+        transport_call, received = await self.call(level='indices')
+
+        assert transport_call == {
+            'method': 'GET',
+            'url': '/_cluster/health',
+            'params': {'level': 'indices'},
+            'body': None,
+        }
+        assert received == {
+            'method': 'GET',
+            'url': '/_cluster/health',
+            'params': {'level': 'indices'},
+            'body': None,
+            'timeout': None,
+            'configured_timeout': self.CONFIGURED_TIMEOUT,
+        }

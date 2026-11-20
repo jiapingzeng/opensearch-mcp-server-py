@@ -4,7 +4,8 @@
 """Smoke tests for the harness hooks the coverage gaps need (see conftest.py and README.md).
 
 - ``fake_opensearch.fail_streaming``: the streaming attempt of
-  ``BufferedAsyncHttpConnection.perform_request`` fails at the connection level and the
+  ``BufferedAsyncHttpConnection.perform_request`` fails with an unexpected error that is not
+  a connection failure (``RuntimeError``), which still reaches the fallback, and the
   fallback retry (``_fallback_perform_request``) is answered;
 - ``stdio_launcher(..., entry='module')``: the server started as
   ``python -m mcp_server_opensearch``;
@@ -75,7 +76,7 @@ async def test_fail_streaming_fails_the_streaming_attempt_and_answers_others(
     url = yarl.URL(f'{fake_opensearch.url}/_cat/indices')
 
     # What BufferedAsyncHttpConnection.perform_request sends: allow_redirects is set.
-    with pytest.raises(harness.aiohttp.ClientConnectionError, match='during streaming'):
+    with pytest.raises(RuntimeError, match='during streaming'):
         async with session.request('GET', url, allow_redirects=True):
             pass
     # What opensearch-py's AsyncHttpConnection.perform_request (the fallback) sends.

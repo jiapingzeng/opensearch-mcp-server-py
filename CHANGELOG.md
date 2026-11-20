@@ -13,6 +13,14 @@ Inspired from [Keep a Changelog](https://keepachangelog.com/en/1.0.0/)
 ### Fixed
 - Bind per-call connection credentials to the caller that supplied the URL ([#287](https://github.com/opensearch-project/opensearch-mcp-server-py/pull/287))
 - Fix CVEs by requiring `aiohttp>=3.14.3` and sync the `uv.lock` ([#294](https://github.com/opensearch-project/opensearch-mcp-server-py/pull/294))
+- Fix the missing-required-field validation error echoing the caller's raw arguments, passwords, tokens and auth headers included; the value of every secret-looking key, hyphenated header names such as `X-Api-Key` and nested dicts and lists included, now shows as `'***'`
+- Fix the OpenAPI tool generator printing its start-up error to stdout, which corrupted the stdio JSON-RPC stream; the error is now logged at ERROR level and start-up continues as before
+- Fix tools generated from the OpenAPI spec sending every omitted optional query parameter as the literal string `None` (e.g. `/_count?allow_no_indices=None`); omitted parameters are no longer sent, while `False`, `0` and empty values still are
+- Fix the generic API tool dropping the request body on GET, so a `GET /_search` with a query ran match-all; GET now sends the body as documented, and DELETE and HEAD still send none
+- Fix a connection failure (refused, reset, timed out or a certificate fingerprint mismatch) being sent twice per transport try, once by the streaming connection and again by its fallback; each try is now sent once, and the error returned to the client is unchanged
+- Fix tools generated from the OpenAPI spec dropping the caller's `timeout` argument (e.g. `ClusterHealthTool` with `timeout: '5s'`) from the request and using it as the HTTP client timeout, which failed the call; `timeout` is now sent to OpenSearch as a query parameter and the client timeout stays the configured one
+- Fix the memory tools never creating the memory index on a managed OpenSearch domain: `create_index` was called with parameter names the API does not have and the schema as a JSON string, so botocore rejected it before sending it and a save while the index was missing failed with `Parameter validation failed`; the call now sends `DomainName`, `IndexName` and `IndexSchema` (the schema document), and an index that already exists still counts as success
+- Fix the agentic memory tools ignoring the config file's `agentic_memory.memory_container_id` at call time: `tools/list` advertised it as the default, but a call that left `memory_container_id` out failed with `Missing required field: 'memory_container_id'` unless `OPENSEARCH_MEMORY_CONTAINER_ID` was set, and then used the env id; the call now uses the id `tools/list` advertises (config file, then env), and an explicit `memory_container_id` still wins
 
 ### Removed
 

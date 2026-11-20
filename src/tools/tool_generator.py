@@ -3,6 +3,7 @@
 
 import aiohttp
 import json
+import logging
 import os
 import ssl
 import yaml
@@ -13,6 +14,8 @@ from mcp.types import TextContent
 from pydantic import BaseModel, create_model
 from typing import Any, Dict, List
 
+
+logger = logging.getLogger(__name__)
 
 # Constants
 BASE_URL = 'https://raw.githubusercontent.com/opensearch-project/opensearch-api-specification/refs/heads/main/spec/namespaces'
@@ -264,9 +267,18 @@ def generate_tool_from_group(base_name: str, endpoints: List[Dict]) -> Dict[str,
                 method = selected_endpoint['method'].upper()  # HTTP method (GET, POST, etc.)
                 api_path = f'/{formatted_path.lstrip("/")}'  # Ensure path starts with /
 
+                # Drop the query parameters the caller left out (None), so they are not sent
+                params_dict = {k: v for k, v in params_dict.items() if v is not None}
+
+                # A caller's `timeout` is OpenSearch's query parameter: pass the client's
+                # configured timeout, so the transport does not take it as the client timeout
+                transport_options = {}
+                if 'timeout' in params_dict:
+                    transport_options['timeout'] = request_client.transport.kwargs.get('timeout')
+
                 # Execute the OpenSearch API request
                 response = await request_client.transport.perform_request(
-                    method=method, url=api_path, params=params_dict, body=body
+                    method=method, url=api_path, params=params_dict, body=body, **transport_options
                 )
 
                 return [
@@ -312,6 +324,6 @@ async def generate_tools_from_openapi() -> Dict[str, Dict[str, Any]]:
                 TOOL_REGISTRY[tool_name] = generate_tool_from_group(base_name, endpoints)
 
     except Exception as e:
-        print(f'Error generating tools: {e}')
+        logger.error(f'Error generating tools: {e}')
 
     return TOOL_REGISTRY
