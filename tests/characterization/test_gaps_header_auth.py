@@ -6,8 +6,8 @@
 Header auth here is ``OPENSEARCH_HEADER_AUTH`` (single mode) or a cluster's
 ``opensearch_header_auth`` (multi mode). Each case makes one ``tools/call`` of ``ListIndexTool`` (``include_detail: false``) through
 ``http_app`` (``ctx.request`` exists only over HTTP) with an ``Authorization`` header the
-header parser (``opensearch.client._get_auth_from_headers``) does not turn into credentials,
-and goldens, under ``golden/gaps_header_auth/``:
+header parser (``opensearch.client._get_auth_from_headers``) cannot use, or Basic credentials
+with an empty password, and goldens, under ``golden/gaps_header_auth/``:
 
 - ``setup``: mode, environment, request headers and cluster config;
 - ``result``: the whole call result;
@@ -16,11 +16,12 @@ and goldens, under ``golden/gaps_header_auth/``:
 - ``events``: the structured log events (``opensearch_request``, ``datasource_connection``,
   ``tool_error``, ``tool_execution``), normalized;
 - ``client_log``: every record the ``opensearch.client`` logger emits (level and message),
-  debug records included: the header parser reports a header it cannot read only there.
+  debug records included: the header parser's warning for a header it cannot use is there.
 
 In single mode the environment also holds basic credentials (``env-user``), so a header the
-parser drops shows up as the server's own credentials reaching the fake. The server checks
-the version at startup with no request headers: the first ``GET /`` of a single-mode case.
+parser dropped would show up as the server's own credentials reaching the fake. The server
+checks the version at startup with no request headers: the first ``GET /`` of a single-mode
+case.
 """
 
 import base64
@@ -202,43 +203,57 @@ def run_case(http_app, fake_opensearch, sent_header_names, caplog, golden, norma
 
 
 # ---------------------------------------------------------------------------
-# single mode (OPENSEARCH_HEADER_AUTH=true): Authorization headers the parser drops
+# single mode (OPENSEARCH_HEADER_AUTH=true): Authorization headers the parser cannot use
 # ---------------------------------------------------------------------------
 
+# Each fails the call with AuthenticationError naming the problem (never the header value)
+# and a warning; no request is sent for the call, so the server's own credentials
+# (env-user) are not used in the header's place. Before the fix, each was dropped (with a
+# debug record for a failed decode) and the call was sent with env-user.
 SINGLE_CASES = [
-    # Gap client.py 1196->1214 (``if token:`` false) is not reachable through a header: the
-    # parser strips the whole header value first, so 'Bearer ' is read as 'Bearer', which is
-    # neither 'bearer ' nor 'basic ' (1198->1214). characterization: current behaviour. An
-    # empty Bearer token is dropped without a log record; the server's own credentials are used.
-    Case('single/bearer_empty_token', headers={'authorization': 'Bearer '}),
+    # The parser strips the whole header value first, so 'Bearer ' is read as the bare scheme.
+    Case('single/bearer_empty_token', headers={'authorization': 'Bearer '}, is_error=True),
     # The same for 'Basic ' with nothing after it.
-    Case('single/basic_empty_credentials', headers={'authorization': 'Basic '}),
-    # Gap 1198->1214: a scheme that is neither Bearer nor Basic is dropped without a log
-    # record; the server's own credentials are used.
-    Case('single/unknown_scheme', headers={'authorization': 'Token char-opaque-token'}),
-    # Gap 1207->1214: Basic credentials that decode to text without ':' are dropped without a
-    # log record; the server's own credentials are used.
-    Case('single/basic_without_colon', headers={'authorization': basic_header(b'header-user')}),
-    # Gap 1211-1212: invalid base64 raises inside the parser; it is swallowed with a debug log
-    # record and the server's own credentials are used.
-    Case('single/basic_invalid_base64', headers={'authorization': 'Basic abc'}),
-    # Gap 1211-1212: base64 of bytes that are not UTF-8, the same.
+    Case('single/basic_empty_credentials', headers={'authorization': 'Basic '}, is_error=True),
+    # A scheme that is neither Bearer nor Basic.
+    Case(
+        'single/unknown_scheme',
+        headers={'authorization': 'Token char-opaque-token'},
+        is_error=True,
+    ),
+    # Basic credentials that decode to text without ':'.
+    Case(
+        'single/basic_without_colon',
+        headers={'authorization': basic_header(b'header-user')},
+        is_error=True,
+    ),
+    # Basic credentials that decode to an empty username.
+    Case(
+        'single/basic_empty_username',
+        headers={'authorization': basic_header(b':header-password')},
+        is_error=True,
+    ),
+    # Invalid base64.
+    Case('single/basic_invalid_base64', headers={'authorization': 'Basic abc'}, is_error=True),
+    # Base64 of bytes that are not UTF-8.
     Case(
         'single/basic_not_utf8',
         headers={'authorization': basic_header(b'\xff\xfe:header-password')},
+        is_error=True,
     ),
-    # characterization: current behaviour. The exception leaves what the parser read before
-    # the Authorization header in place: the opensearch-url header is still used.
+    # No header value of the request is applied: before the fix, the opensearch-url header
+    # (read before Authorization) stayed in effect and, with no auth, the call went there.
     Case(
-        'single/basic_invalid_base64_keeps_header_url',
+        'single/basic_invalid_base64_with_header_url',
         env={**HEADER_AUTH, **NO_AUTH},
         headers={'opensearch-url': HEADER_URL, 'authorization': 'Basic abc'},
+        is_error=True,
     ),
 ]
 
 
 @pytest.mark.parametrize('case', SINGLE_CASES, ids=lambda case: case.name)
-async def test_single_mode_header_auth_dropped_authorization(run_case, case):
+async def test_single_mode_header_auth_unusable_authorization(run_case, case):
     await run_case(case)
 
 

@@ -877,7 +877,9 @@ class TestHeaderBasedBearerAuth:
     def test_malformed_authorization_header(
         self, mock_get_region, mock_opensearch, mock_request_ctx
     ):
-        """Test that malformed Authorization header is gracefully ignored."""
+        """A malformed Authorization header fails the call, not the env credentials."""
+        from starlette.requests import Request
+
         # Set environment variables
         os.environ['OPENSEARCH_URL'] = 'https://test-opensearch-domain.com'
         os.environ['OPENSEARCH_USERNAME'] = 'env-user'
@@ -887,24 +889,19 @@ class TestHeaderBasedBearerAuth:
         # Mock AWS region
         mock_get_region.return_value = 'us-east-1'
 
-        # Create mock request with malformed Authorization header
-        mock_request = Mock()
+        # Create mock request with malformed Authorization header (the decoder drops
+        # '-' and '!', and the 13 characters left cannot be one more than a multiple
+        # of 4, so the decode fails)
+        mock_request = Mock(spec=Request)
         mock_request.headers = {'authorization': 'Basic invalid-base64!!!'}
 
         # Mock request context var to return the request directly
         mock_request_ctx.get.return_value = mock_request
 
-        # Mock OpenSearch client
-        mock_client = Mock()
-        mock_opensearch.return_value = mock_client
-
-        # Execute
-        client = initialize_client(baseToolArgs(opensearch_cluster_name=''))
-
-        # Assert - should fall back to env var credentials
-        assert client == mock_client
-        call_kwargs = mock_opensearch.call_args[1]
-        assert call_kwargs['http_auth'] == ('env-user', 'env-password')
+        # Execute and assert: fails closed, no client built
+        with pytest.raises(AuthenticationError, match='not valid base64'):
+            initialize_client(baseToolArgs(opensearch_cluster_name=''))
+        mock_opensearch.assert_not_called()
 
     @patch('opensearch.client.request_context_var')
     @patch('opensearch.client.AsyncOpenSearch')
@@ -912,8 +909,9 @@ class TestHeaderBasedBearerAuth:
     def test_authorization_header_without_colon(
         self, mock_get_region, mock_opensearch, mock_request_ctx
     ):
-        """Test Authorization header with credentials that don't contain a colon."""
+        """Basic credentials without a colon fail the call, not the env credentials."""
         import base64
+        from starlette.requests import Request
 
         # Set environment variables
         os.environ['OPENSEARCH_URL'] = 'https://test-opensearch-domain.com'
@@ -925,7 +923,7 @@ class TestHeaderBasedBearerAuth:
         mock_get_region.return_value = 'us-east-1'
 
         # Create mock request with Authorization header without colon
-        mock_request = Mock()
+        mock_request = Mock(spec=Request)
         credentials = 'usernameonly'
         encoded_credentials = base64.b64encode(credentials.encode('utf-8')).decode('utf-8')
         mock_request.headers = {'authorization': f'Basic {encoded_credentials}'}
@@ -933,17 +931,10 @@ class TestHeaderBasedBearerAuth:
         # Mock request context var to return the request directly
         mock_request_ctx.get.return_value = mock_request
 
-        # Mock OpenSearch client
-        mock_client = Mock()
-        mock_opensearch.return_value = mock_client
-
-        # Execute
-        client = initialize_client(baseToolArgs(opensearch_cluster_name=''))
-
-        # Assert - should fall back to env var credentials since format is invalid
-        assert client == mock_client
-        call_kwargs = mock_opensearch.call_args[1]
-        assert call_kwargs['http_auth'] == ('env-user', 'env-password')
+        # Execute and assert: fails closed, no client built
+        with pytest.raises(AuthenticationError, match="no ':'"):
+            initialize_client(baseToolArgs(opensearch_cluster_name=''))
+        mock_opensearch.assert_not_called()
 
 
 class TestHeaderUrlBinding:
@@ -1787,3 +1778,1023 @@ class TestAmbientAwsFallbackOptIn:
         )
 
         assert mock_opensearch.call_args[1]['http_auth'] == ('caller', 'caller-pass')
+
+
+class TestMissingProfileFailsClosed:
+    """A profile that was asked for but cannot be loaded fails the call.
+
+    Before, the client logged a warning and went on with the default credential chain
+    (``[default]``, ``AWS_PROFILE`` or env keys), so the request was signed with
+    credentials other than the configured ones: an unknown ``--profile`` (auth
+    characterization 11, finding 6) and, in multi mode, a cluster whose ``aws_profile``
+    does not exist (13g).
+    """
+
+    MISSING = 'char-no-such-profile'
+    ENV = [
+        'OPENSEARCH_URL',
+        'OPENSEARCH_USERNAME',
+        'OPENSEARCH_PASSWORD',
+        'OPENSEARCH_NO_AUTH',
+        'OPENSEARCH_HEADER_AUTH',
+        'OPENSEARCH_DYNAMIC_CONNECTION',
+        'OPENSEARCH_ALLOW_AMBIENT_AWS_FALLBACK',
+        'AWS_PROFILE',
+        'AWS_IAM_ARN',
+        'AWS_REGION',
+        'AWS_ACCESS_KEY_ID',
+        'AWS_SECRET_ACCESS_KEY',
+        'AWS_SESSION_TOKEN',
+    ]
+
+    def setup_method(self):
+        from mcp_server_opensearch.global_state import set_mode, set_profile
+
+        self.original_env = {key: os.environ.pop(key) for key in self.ENV if key in os.environ}
+        os.environ['OPENSEARCH_URL'] = 'https://env-cluster.example.com'
+        set_mode('single')
+        set_profile('')
+
+    def teardown_method(self):
+        from mcp_server_opensearch.global_state import set_profile
+
+        set_profile('')
+        for key in self.ENV:
+            os.environ.pop(key, None)
+        os.environ.update(self.original_env)
+
+    @staticmethod
+    def _stub_sessions(mock_boto_session):
+        """Stub boto3: one known profile, the missing one raises, the default chain signs.
+
+        Each identity has its own access key, so a test can tell which one signed.
+        """
+        from botocore.exceptions import ProfileNotFound
+
+        def session(profile_name=None, **kwargs):
+            if profile_name is None:
+                key = 'DEFAULT_CHAIN_KEY'
+            elif profile_name == 'char-a':
+                key = 'PROFILE_A_KEY'
+            else:
+                raise ProfileNotFound(profile=profile_name)
+            return Mock(
+                get_credentials=Mock(
+                    return_value=Mock(access_key=key, secret_key=f'{key}_SECRET', token=None)
+                )
+            )
+
+        mock_boto_session.side_effect = session
+
+    @staticmethod
+    def _signed_by(mock_opensearch):
+        auth = mock_opensearch.call_args[1]['http_auth']
+        assert isinstance(auth, AWSV4SignerAsyncAuth)
+        return auth.signer.credentials.access_key
+
+    @staticmethod
+    def _cluster(**kwargs):
+        from mcp_server_opensearch.clusters_information import ClusterInfo
+
+        return ClusterInfo(opensearch_url='https://cluster.example.com', **kwargs)
+
+    def _assert_failed_closed(self, excinfo, mock_opensearch, caplog):
+        message = str(excinfo.value)
+        # The error names the profile and no credential value.
+        assert f'The config profile ({self.MISSING}) could not be found' in message
+        assert 'KEY' not in message and 'SECRET' not in message
+        # No client was built, so nothing can be sent or signed.
+        mock_opensearch.assert_not_called()
+        # The warning log line is kept.
+        assert f"Failed to create boto3 session with profile '{self.MISSING}'" in caplog.text, (
+            caplog.text
+        )
+
+    # Finding 6 (auth characterization 11): an unknown --profile.
+    @patch('opensearch.client.boto3.Session')
+    @patch('opensearch.client.AsyncOpenSearch')
+    @patch('opensearch.client.get_aws_region_single_mode', return_value='us-east-1')
+    def test_unknown_cli_profile_fails_instead_of_default_chain(
+        self, mock_region, mock_opensearch, mock_boto_session, caplog
+    ):
+        from mcp_server_opensearch.global_state import set_profile
+
+        self._stub_sessions(mock_boto_session)
+        set_profile(self.MISSING)
+
+        with pytest.raises(ConfigurationError) as excinfo:
+            initialize_client(baseToolArgs(opensearch_cluster_name=''))
+
+        self._assert_failed_closed(excinfo, mock_opensearch, caplog)
+        assert mock_boto_session.call_args_list == [((), {'profile_name': self.MISSING})]
+
+    # The same path: a per-call aws_profile against the operator's own URL.
+    @patch('opensearch.client.boto3.Session')
+    @patch('opensearch.client.AsyncOpenSearch')
+    @patch('opensearch.client.get_aws_region_single_mode', return_value='us-east-1')
+    def test_unknown_per_call_profile_fails_instead_of_default_chain(
+        self, mock_region, mock_opensearch, mock_boto_session, caplog
+    ):
+        self._stub_sessions(mock_boto_session)
+        os.environ['OPENSEARCH_DYNAMIC_CONNECTION'] = 'true'
+
+        with pytest.raises(ConfigurationError) as excinfo:
+            initialize_client(baseToolArgs(opensearch_cluster_name='', aws_profile=self.MISSING))
+
+        self._assert_failed_closed(excinfo, mock_opensearch, caplog)
+
+    # 13g: a multi-mode cluster whose aws_profile does not exist.
+    @patch('opensearch.client.boto3.Session')
+    @patch('opensearch.client.AsyncOpenSearch')
+    @patch('opensearch.client.get_aws_region_multi_mode', return_value='us-east-1')
+    def test_missing_cluster_profile_fails_instead_of_default_chain(
+        self, mock_region, mock_opensearch, mock_boto_session, caplog
+    ):
+        from opensearch.client import _initialize_client_multi_mode
+
+        self._stub_sessions(mock_boto_session)
+
+        with pytest.raises(ConfigurationError) as excinfo:
+            _initialize_client_multi_mode(self._cluster(profile=self.MISSING))
+
+        self._assert_failed_closed(excinfo, mock_opensearch, caplog)
+        assert 'cluster.example.com' in str(excinfo.value)
+        assert mock_boto_session.call_args_list == [((), {'profile_name': self.MISSING})]
+
+    # 13g: the same when AWS_PROFILE names a profile that does exist; it is not used either.
+    @patch('opensearch.client.boto3.Session')
+    @patch('opensearch.client.AsyncOpenSearch')
+    @patch('opensearch.client.get_aws_region_multi_mode', return_value='us-east-1')
+    def test_missing_cluster_profile_does_not_fall_back_to_aws_profile(
+        self, mock_region, mock_opensearch, mock_boto_session, caplog
+    ):
+        from opensearch.client import _initialize_client_multi_mode
+
+        self._stub_sessions(mock_boto_session)
+        os.environ['AWS_PROFILE'] = 'char-a'
+
+        with pytest.raises(ConfigurationError) as excinfo:
+            _initialize_client_multi_mode(self._cluster(profile=self.MISSING))
+
+        self._assert_failed_closed(excinfo, mock_opensearch, caplog)
+
+    # Unchanged: a valid --profile signs with that profile.
+    @patch('opensearch.client.boto3.Session')
+    @patch('opensearch.client.AsyncOpenSearch')
+    @patch('opensearch.client.get_aws_region_single_mode', return_value='us-east-1')
+    def test_valid_cli_profile_signs_with_it(
+        self, mock_region, mock_opensearch, mock_boto_session
+    ):
+        from mcp_server_opensearch.global_state import set_profile
+
+        self._stub_sessions(mock_boto_session)
+        set_profile('char-a')
+
+        initialize_client(baseToolArgs(opensearch_cluster_name=''))
+
+        assert self._signed_by(mock_opensearch) == 'PROFILE_A_KEY'
+
+    # Unchanged: a valid cluster profile signs with that profile.
+    @patch('opensearch.client.boto3.Session')
+    @patch('opensearch.client.AsyncOpenSearch')
+    @patch('opensearch.client.get_aws_region_multi_mode', return_value='us-east-1')
+    def test_valid_cluster_profile_signs_with_it(
+        self, mock_region, mock_opensearch, mock_boto_session
+    ):
+        from opensearch.client import _initialize_client_multi_mode
+
+        self._stub_sessions(mock_boto_session)
+
+        _initialize_client_multi_mode(self._cluster(profile='char-a'))
+
+        assert self._signed_by(mock_opensearch) == 'PROFILE_A_KEY'
+
+    # Unchanged: with no profile asked for, the default credential chain signs.
+    @patch('opensearch.client.boto3.Session')
+    @patch('opensearch.client.AsyncOpenSearch')
+    @patch('opensearch.client.get_aws_region_single_mode', return_value='us-east-1')
+    def test_no_profile_single_mode_keeps_default_chain(
+        self, mock_region, mock_opensearch, mock_boto_session
+    ):
+        self._stub_sessions(mock_boto_session)
+
+        initialize_client(baseToolArgs(opensearch_cluster_name=''))
+
+        assert self._signed_by(mock_opensearch) == 'DEFAULT_CHAIN_KEY'
+        assert mock_boto_session.call_args_list == [((), {})]
+
+    @patch('opensearch.client.boto3.Session')
+    @patch('opensearch.client.AsyncOpenSearch')
+    @patch('opensearch.client.get_aws_region_multi_mode', return_value='us-east-1')
+    def test_no_profile_multi_mode_keeps_default_chain(
+        self, mock_region, mock_opensearch, mock_boto_session
+    ):
+        from opensearch.client import _initialize_client_multi_mode
+
+        self._stub_sessions(mock_boto_session)
+
+        _initialize_client_multi_mode(self._cluster())
+
+        assert self._signed_by(mock_opensearch) == 'DEFAULT_CHAIN_KEY'
+        assert mock_boto_session.call_args_list == [((), {})]
+
+
+class TestMissingProfileFailsOnlySigningPaths:
+    """A profile that cannot be loaded fails only the calls that sign with its session.
+
+    Spec 32 made the session failure fatal before the auth method was chosen, so calls that
+    never used the session (no auth, basic auth, header credentials) failed too. They run as
+    before 32 again (and keep the warning); IAM role and AWS credentials auth still fail.
+    """
+
+    MISSING = 'char-no-such-profile'
+    ENV = TestMissingProfileFailsClosed.ENV
+
+    setup_method = TestMissingProfileFailsClosed.setup_method
+    teardown_method = TestMissingProfileFailsClosed.teardown_method
+    _stub_sessions = staticmethod(TestMissingProfileFailsClosed._stub_sessions)
+    _signed_by = staticmethod(TestMissingProfileFailsClosed._signed_by)
+    _cluster = staticmethod(TestMissingProfileFailsClosed._cluster)
+    _assert_failed_closed = TestMissingProfileFailsClosed._assert_failed_closed
+
+    def _assert_warned(self, caplog):
+        assert f"Failed to create boto3 session with profile '{self.MISSING}'" in caplog.text, (
+            caplog.text
+        )
+
+    # Restored path: basic auth with an unknown --profile.
+    @patch('opensearch.client.boto3.Session')
+    @patch('opensearch.client.AsyncOpenSearch')
+    @patch('opensearch.client.get_aws_region_single_mode', return_value=None)
+    def test_basic_auth_with_unknown_cli_profile_runs(
+        self, mock_region, mock_opensearch, mock_boto_session, caplog
+    ):
+        from mcp_server_opensearch.global_state import set_profile
+
+        self._stub_sessions(mock_boto_session)
+        set_profile(self.MISSING)
+        os.environ['OPENSEARCH_USERNAME'] = 'env-user'
+        os.environ['OPENSEARCH_PASSWORD'] = 'env-password'
+
+        initialize_client(baseToolArgs(opensearch_cluster_name=''))
+
+        assert mock_opensearch.call_args[1]['http_auth'] == ('env-user', 'env-password')
+        self._assert_warned(caplog)
+
+    # Restored path: no auth with an unknown --profile.
+    @patch('opensearch.client.boto3.Session')
+    @patch('opensearch.client.AsyncOpenSearch')
+    @patch('opensearch.client.get_aws_region_single_mode', return_value=None)
+    def test_no_auth_with_unknown_cli_profile_runs(
+        self, mock_region, mock_opensearch, mock_boto_session, caplog
+    ):
+        from mcp_server_opensearch.global_state import set_profile
+
+        self._stub_sessions(mock_boto_session)
+        set_profile(self.MISSING)
+        os.environ['OPENSEARCH_NO_AUTH'] = 'true'
+
+        initialize_client(baseToolArgs(opensearch_cluster_name=''))
+
+        assert 'http_auth' not in mock_opensearch.call_args[1]
+        self._assert_warned(caplog)
+
+    # Restored path: AWS keys from request headers with an unknown --profile.
+    @patch('opensearch.client.request_context_var')
+    @patch('opensearch.client.boto3.Session')
+    @patch('opensearch.client.AsyncOpenSearch')
+    @patch('opensearch.client.get_aws_region_single_mode', return_value=None)
+    def test_header_aws_keys_with_unknown_cli_profile_run(
+        self, mock_region, mock_opensearch, mock_boto_session, mock_request_ctx, caplog
+    ):
+        from mcp_server_opensearch.global_state import set_profile
+        from starlette.requests import Request
+
+        self._stub_sessions(mock_boto_session)
+        set_profile(self.MISSING)
+        os.environ['OPENSEARCH_HEADER_AUTH'] = 'true'
+        mock_request = Mock(spec=Request)
+        mock_request.headers = {
+            'aws-access-key-id': 'HEADER_KEY',
+            'aws-secret-access-key': 'HEADER_SECRET',
+            'aws-region': 'eu-west-1',
+        }
+        mock_request_ctx.get.return_value = mock_request
+
+        initialize_client(baseToolArgs(opensearch_cluster_name=''))
+
+        assert self._signed_by(mock_opensearch) == 'HEADER_KEY'
+        self._assert_warned(caplog)
+
+    # Restored path: a bearer header with an unknown --profile.
+    @patch('opensearch.client.request_context_var')
+    @patch('opensearch.client.boto3.Session')
+    @patch('opensearch.client.AsyncOpenSearch')
+    @patch('opensearch.client.get_aws_region_single_mode', return_value=None)
+    def test_bearer_header_with_unknown_cli_profile_runs(
+        self, mock_region, mock_opensearch, mock_boto_session, mock_request_ctx, caplog
+    ):
+        from mcp_server_opensearch.global_state import set_profile
+        from starlette.requests import Request
+
+        self._stub_sessions(mock_boto_session)
+        set_profile(self.MISSING)
+        os.environ['OPENSEARCH_HEADER_AUTH'] = 'true'
+        mock_request = Mock(spec=Request)
+        mock_request.headers = {'authorization': 'Bearer char-token'}
+        mock_request_ctx.get.return_value = mock_request
+
+        initialize_client(baseToolArgs(opensearch_cluster_name=''))
+
+        assert mock_opensearch.call_args[1]['headers'] == {'Authorization': 'Bearer char-token'}
+        self._assert_warned(caplog)
+
+    # Restored path: a multi-mode basic auth cluster whose profile does not exist.
+    @patch('opensearch.client.boto3.Session')
+    @patch('opensearch.client.AsyncOpenSearch')
+    @patch('opensearch.client.get_aws_region_multi_mode', return_value=None)
+    def test_basic_auth_cluster_with_missing_profile_runs(
+        self, mock_region, mock_opensearch, mock_boto_session, caplog
+    ):
+        from opensearch.client import _initialize_client_multi_mode
+
+        self._stub_sessions(mock_boto_session)
+
+        _initialize_client_multi_mode(
+            self._cluster(
+                profile=self.MISSING,
+                opensearch_username='cluster-user',
+                opensearch_password='cluster-password',
+            )
+        )
+
+        assert mock_opensearch.call_args[1]['http_auth'] == ('cluster-user', 'cluster-password')
+        self._assert_warned(caplog)
+
+    # As before 32: the bare session is still built on these paths, so an AWS_PROFILE that
+    # cannot be loaded either still fails the call (it never signs with that session).
+    @patch('opensearch.client.boto3.Session')
+    @patch('opensearch.client.AsyncOpenSearch')
+    @patch('opensearch.client.get_aws_region_single_mode', return_value=None)
+    def test_basic_auth_still_fails_when_bare_session_fails(
+        self, mock_region, mock_opensearch, mock_boto_session, caplog
+    ):
+        from botocore.exceptions import ProfileNotFound
+
+        def session(profile_name=None, **kwargs):
+            # The bare session reads AWS_PROFILE, which names the same missing profile.
+            raise ProfileNotFound(profile=self.MISSING)
+
+        mock_boto_session.side_effect = session
+        os.environ['AWS_PROFILE'] = self.MISSING
+        os.environ['OPENSEARCH_USERNAME'] = 'env-user'
+        os.environ['OPENSEARCH_PASSWORD'] = 'env-password'
+
+        with pytest.raises(ConfigurationError) as excinfo:
+            initialize_client(baseToolArgs(opensearch_cluster_name=''))
+
+        self._assert_failed_closed(excinfo, mock_opensearch, caplog)
+        assert mock_boto_session.call_args_list == [((), {'profile_name': self.MISSING}), ((), {})]
+
+    # Still fails: IAM role assumption signs the STS call with the session.
+    @patch('opensearch.client.boto3.Session')
+    @patch('opensearch.client.AsyncOpenSearch')
+    @patch('opensearch.client.get_aws_region_single_mode', return_value='us-east-1')
+    def test_iam_role_with_unknown_cli_profile_fails(
+        self, mock_region, mock_opensearch, mock_boto_session, caplog
+    ):
+        from mcp_server_opensearch.global_state import set_profile
+
+        self._stub_sessions(mock_boto_session)
+        set_profile(self.MISSING)
+        os.environ['AWS_IAM_ARN'] = 'arn:aws:iam::123456789012:role/char-role'
+
+        with pytest.raises(ConfigurationError) as excinfo:
+            initialize_client(baseToolArgs(opensearch_cluster_name=''))
+
+        self._assert_failed_closed(excinfo, mock_opensearch, caplog)
+        # No bare session was built, so no STS call could be made with other credentials.
+        assert mock_boto_session.call_args_list == [((), {'profile_name': self.MISSING})]
+
+    # Still fails: basic auth without a password falls through to AWS credentials auth.
+    @patch('opensearch.client.boto3.Session')
+    @patch('opensearch.client.AsyncOpenSearch')
+    @patch('opensearch.client.get_aws_region_multi_mode', return_value='us-east-1')
+    def test_cluster_without_basic_password_and_missing_profile_fails(
+        self, mock_region, mock_opensearch, mock_boto_session, caplog
+    ):
+        from opensearch.client import _initialize_client_multi_mode
+
+        self._stub_sessions(mock_boto_session)
+
+        with pytest.raises(ConfigurationError) as excinfo:
+            _initialize_client_multi_mode(
+                self._cluster(profile=self.MISSING, opensearch_username='cluster-user')
+            )
+
+        self._assert_failed_closed(excinfo, mock_opensearch, caplog)
+
+
+class TestProfileSessionErrorNamesProfile:
+    """A named profile's session failing with anything but ``ProfileNotFound`` names it.
+
+    botocore's text for, say, a malformed config file names only the file; the error now
+    names the profile too. ``ProfileNotFound`` keeps its own text, which names the profile.
+    """
+
+    PROFILE = 'char-broken-profile'
+    BOTO3_TEXT = 'Unable to parse config file: /char/aws/config'
+    ENV = TestMissingProfileFailsClosed.ENV
+
+    setup_method = TestMissingProfileFailsClosed.setup_method
+    teardown_method = TestMissingProfileFailsClosed.teardown_method
+    _cluster = staticmethod(TestMissingProfileFailsClosed._cluster)
+
+    def _stub_broken(self, mock_boto_session):
+        def session(profile_name=None, **kwargs):
+            if profile_name:
+                raise Exception(self.BOTO3_TEXT)
+            return Mock(get_credentials=Mock(return_value=Mock(access_key='DEFAULT_CHAIN_KEY')))
+
+        mock_boto_session.side_effect = session
+
+    def _assert_names_profile(self, excinfo, mock_opensearch):
+        message = str(excinfo.value)
+        assert (
+            f"Failed to create boto3 session with profile '{self.PROFILE}': {self.BOTO3_TEXT}"
+            in message
+        ), message
+        mock_opensearch.assert_not_called()
+
+    @patch('opensearch.client.boto3.Session')
+    @patch('opensearch.client.AsyncOpenSearch')
+    @patch('opensearch.client.get_aws_region_single_mode', return_value='us-east-1')
+    def test_single_mode_generic_error_names_profile(
+        self, mock_region, mock_opensearch, mock_boto_session
+    ):
+        from mcp_server_opensearch.global_state import set_profile
+
+        self._stub_broken(mock_boto_session)
+        set_profile(self.PROFILE)
+
+        with pytest.raises(ConfigurationError) as excinfo:
+            initialize_client(baseToolArgs(opensearch_cluster_name=''))
+
+        self._assert_names_profile(excinfo, mock_opensearch)
+        assert str(excinfo.value).startswith('Failed to initialize single mode client: ')
+
+    @patch('opensearch.client.boto3.Session')
+    @patch('opensearch.client.AsyncOpenSearch')
+    @patch('opensearch.client.get_aws_region_multi_mode', return_value='us-east-1')
+    def test_multi_mode_generic_error_names_profile(
+        self, mock_region, mock_opensearch, mock_boto_session
+    ):
+        from opensearch.client import _initialize_client_multi_mode
+
+        self._stub_broken(mock_boto_session)
+
+        with pytest.raises(ConfigurationError) as excinfo:
+            _initialize_client_multi_mode(self._cluster(profile=self.PROFILE))
+
+        self._assert_names_profile(excinfo, mock_opensearch)
+        assert 'cluster.example.com' in str(excinfo.value)
+
+    def test_profile_not_found_is_raised_unchanged(self):
+        from botocore.exceptions import ProfileNotFound
+        from opensearch.client import raise_profile_session_error
+
+        error = ProfileNotFound(profile=self.PROFILE)
+        with pytest.raises(ProfileNotFound) as excinfo:
+            raise_profile_session_error(self.PROFILE, error)
+
+        assert excinfo.value is error
+        assert str(excinfo.value) == f'The config profile ({self.PROFILE}) could not be found'
+
+    def test_other_error_is_wrapped_naming_profile(self):
+        from opensearch.client import ProfileSessionError, raise_profile_session_error
+
+        error = Exception(self.BOTO3_TEXT)
+        with pytest.raises(ProfileSessionError) as excinfo:
+            raise_profile_session_error(self.PROFILE, error)
+
+        assert str(excinfo.value) == (
+            f"Failed to create boto3 session with profile '{self.PROFILE}': {self.BOTO3_TEXT}"
+        )
+        assert excinfo.value.__cause__ is error
+
+
+class TestProfileSessionErrorRaisedWhereSessionIsUsed:
+    """The session error is raised where a path first uses the session, not decided up front.
+
+    32b chose up front, from a copy of the auth branch conditions, whether the chosen
+    branch would sign with the session. Now ``_AwsSession.require()`` is the only way to
+    the session, so the outcome follows whichever branch actually runs.
+    """
+
+    MISSING = 'char-no-such-profile'
+
+    # Spec item 2: a signing path reached through the accessor raises the saved error
+    # even when the branch conditions change.
+    @patch('opensearch.client._log_connection_event')
+    @patch('opensearch.client.AWSV4SignerAsyncAuth')
+    @patch('opensearch.client.boto3.Session')
+    @patch('opensearch.client.AsyncOpenSearch')
+    def test_changed_branch_reaching_session_raises_saved_error_and_does_not_sign(
+        self, mock_opensearch, mock_boto_session, mock_signer, mock_log_event, caplog
+    ):
+        from botocore.exceptions import ProfileNotFound
+        from opensearch.client import _AwsSession, _create_opensearch_client
+
+        TestMissingProfileFailsClosed._stub_sessions(mock_boto_session)
+
+        # Change the branch conditions: the basic auth branch, which does not sign
+        # today, now reaches the session the way a new or reordered SigV4 branch would.
+        # 32b's up-front choice said basic auth needs no session, so it would have gone on.
+        with patch.object(_AwsSession, 'not_used', _AwsSession.require):
+            with pytest.raises(ProfileNotFound) as excinfo:
+                _create_opensearch_client(
+                    opensearch_url='https://cluster.example.com',
+                    opensearch_username='user',
+                    opensearch_password='password',
+                    profile=self.MISSING,
+                    aws_region='us-east-1',
+                )
+
+        # The saved error comes out as it is: the auth chain does not wrap it.
+        assert str(excinfo.value) == f'The config profile ({self.MISSING}) could not be found'
+        mock_log_event.assert_not_called()
+        # Nothing signs: no client, no signer, and no other session was built to sign with.
+        mock_opensearch.assert_not_called()
+        mock_signer.assert_not_called()
+        assert mock_boto_session.call_args_list == [((), {'profile_name': self.MISSING})]
+        assert f"Failed to create boto3 session with profile '{self.MISSING}'" in caplog.text
+
+
+def _basic(raw: bytes) -> str:
+    import base64
+
+    return 'Basic ' + base64.b64encode(raw).decode('ascii')
+
+
+class TestUnusableAuthorizationHeaderFailsClosed:
+    """With header auth, an Authorization header that cannot be used fails the call.
+
+    Before, the header parser dropped it (silently, or with a debug record for a failed
+    decode) and the call went on with the server's own credentials, the env ones in
+    single mode and the cluster's in multi mode; after a failed decode, the header values
+    read before Authorization (opensearch-url, aws-region, ...) stayed in effect (header
+    auth gaps, 13a). Now it raises AuthenticationError naming the problem, logs a warning,
+    applies no header value and builds no client, so nothing is sent.
+    """
+
+    ENV = [
+        'OPENSEARCH_URL',
+        'OPENSEARCH_USERNAME',
+        'OPENSEARCH_PASSWORD',
+        'OPENSEARCH_NO_AUTH',
+        'OPENSEARCH_HEADER_AUTH',
+        'OPENSEARCH_DYNAMIC_CONNECTION',
+        'OPENSEARCH_ALLOW_AMBIENT_AWS_FALLBACK',
+        'AWS_PROFILE',
+        'AWS_IAM_ARN',
+        'AWS_REGION',
+        'AWS_ACCESS_KEY_ID',
+        'AWS_SECRET_ACCESS_KEY',
+        'AWS_SESSION_TOKEN',
+    ]
+
+    # (case id, Authorization header value, problem named in the error and the warning,
+    # fragments of the header value that must appear in neither)
+    UNUSABLE = [
+        ('bearer_empty_token', 'Bearer ', 'the Bearer token is empty', []),
+        ('bearer_bare_scheme', 'bearer', 'the Bearer token is empty', []),
+        ('basic_empty_credentials', 'Basic ', 'the Basic credentials are empty', []),
+        (
+            'unknown_scheme',
+            'Token char-opaque-token',
+            'the scheme is neither Bearer nor Basic',
+            ['char-opaque-token', 'Token'],
+        ),
+        (
+            'raw_token_without_scheme',
+            'char-raw-token',
+            'the scheme is neither Bearer nor Basic',
+            ['char-raw-token'],
+        ),
+        (
+            'basic_without_colon',
+            _basic(b'char-header-user'),
+            "the Basic credentials have no ':' between username and password",
+            ['char-header-user', _basic(b'char-header-user')[6:]],
+        ),
+        (
+            'basic_invalid_base64',
+            'Basic abc',
+            'the Basic credentials are not valid base64',
+            ['abc'],
+        ),
+        (
+            'basic_not_ascii',
+            'Basic char-päss',
+            'the Basic credentials are not valid base64',
+            ['char-päss'],
+        ),
+        (
+            'basic_not_utf8',
+            _basic(b'\xff\xfe:char-header-password'),
+            'the Basic credentials are not UTF-8',
+            ['char-header-password', _basic(b'\xff\xfe:char-header-password')[6:]],
+        ),
+        (
+            'basic_empty_username',
+            _basic(b':char-header-password'),
+            'the Basic username is empty',
+            ['char-header-password', _basic(b':char-header-password')[6:]],
+        ),
+    ]
+    UNUSABLE_IDS = [case[0] for case in UNUSABLE]
+
+    # (Authorization header value, client kwargs it must produce): the usable forms,
+    # unchanged by the fix, in single and multi mode.
+    USABLE = [
+        ('Bearer char-token', {'headers': {'Authorization': 'Bearer char-token'}}),
+        ('bearer   char-token  ', {'headers': {'Authorization': 'Bearer char-token'}}),
+        ('BEARER char token', {'headers': {'Authorization': 'Bearer char token'}}),
+        (
+            _basic(b'header-user:header-password'),
+            {'http_auth': ('header-user', 'header-password')},
+        ),
+        (
+            'basic  ' + _basic(b'header-user:pa:ss')[6:],
+            {'http_auth': ('header-user', 'pa:ss')},
+        ),
+    ]
+    USABLE_IDS = [
+        'bearer',
+        'bearer_lower_spaces',
+        'bearer_upper_space_in_token',
+        'basic',
+        'basic_colon_in_password',
+    ]
+
+    def setup_method(self):
+        from mcp_server_opensearch.global_state import set_mode, set_profile
+
+        self.original_env = {key: os.environ.pop(key) for key in self.ENV if key in os.environ}
+        os.environ['OPENSEARCH_URL'] = 'https://env-cluster.example.com'
+        os.environ['OPENSEARCH_USERNAME'] = 'env-user'
+        os.environ['OPENSEARCH_PASSWORD'] = 'env-password'
+        os.environ['OPENSEARCH_HEADER_AUTH'] = 'true'
+        set_mode('single')
+        set_profile('')
+
+    def teardown_method(self):
+        for key in self.ENV:
+            os.environ.pop(key, None)
+        os.environ.update(self.original_env)
+
+    @staticmethod
+    def _ctx(mock_request_ctx, headers):
+        from starlette.requests import Request
+
+        mock_request = Mock(spec=Request)
+        mock_request.headers = headers
+        mock_request_ctx.get.return_value = mock_request
+
+    @staticmethod
+    def _cluster(**kwargs):
+        from mcp_server_opensearch.clusters_information import ClusterInfo
+
+        return ClusterInfo(
+            opensearch_url='https://cluster.example.com', opensearch_header_auth=True, **kwargs
+        )
+
+    @staticmethod
+    def _assert_failed_closed(excinfo, problem, secrets, mock_build, caplog):
+        message = str(excinfo.value)
+        # The error says which form was wrong, and nothing of the header value; the
+        # decode error (whose object holds the decoded value) is not shown with it.
+        assert message == f'Unusable Authorization header: {problem}.'
+        assert excinfo.value.__cause__ is None and excinfo.value.__suppress_context__
+        # A warning is logged with the same problem.
+        warnings = [
+            record.getMessage()
+            for record in caplog.records
+            if record.name == 'opensearch.client' and record.levelname == 'WARNING'
+        ]
+        assert warnings == [
+            f'[HEADER AUTH] Unusable Authorization header: {problem}; failing the call.'
+        ], caplog.text
+        for secret in secrets:
+            assert secret not in message
+            assert secret not in caplog.text
+        # No client is built, so no request is sent with any credentials.
+        mock_build.assert_not_called()
+
+    # Spec Do 1 and 3, single mode: each unusable form fails instead of using the env
+    # basic credentials (env-user).
+    @pytest.mark.parametrize('case_id, value, problem, secrets', UNUSABLE, ids=UNUSABLE_IDS)
+    @patch('opensearch.client.request_context_var')
+    @patch('opensearch.client.AsyncOpenSearch')
+    @patch('opensearch.client.get_aws_region_single_mode', return_value='us-east-1')
+    def test_single_mode_unusable_header_fails_instead_of_server_credentials(
+        self,
+        mock_region,
+        mock_opensearch,
+        mock_request_ctx,
+        case_id,
+        value,
+        problem,
+        secrets,
+        caplog,
+    ):
+        self._ctx(mock_request_ctx, {'authorization': value})
+
+        with pytest.raises(AuthenticationError) as excinfo:
+            initialize_client(baseToolArgs(opensearch_cluster_name=''))
+
+        self._assert_failed_closed(excinfo, problem, secrets, mock_opensearch, caplog)
+
+    # Spec Do 1 and 3, multi mode: each unusable form fails instead of using the
+    # cluster's own basic credentials.
+    @pytest.mark.parametrize('case_id, value, problem, secrets', UNUSABLE, ids=UNUSABLE_IDS)
+    @patch('opensearch.client.request_context_var')
+    @patch('opensearch.client.AsyncOpenSearch')
+    @patch('opensearch.client.get_aws_region_multi_mode', return_value='us-east-1')
+    def test_multi_mode_unusable_header_fails_instead_of_cluster_credentials(
+        self,
+        mock_region,
+        mock_opensearch,
+        mock_request_ctx,
+        case_id,
+        value,
+        problem,
+        secrets,
+        caplog,
+    ):
+        from opensearch.client import _initialize_client_multi_mode
+
+        self._ctx(mock_request_ctx, {'authorization': value})
+        cluster = self._cluster(
+            opensearch_username='cluster-user', opensearch_password='cluster-password'
+        )
+
+        with pytest.raises(AuthenticationError) as excinfo:
+            _initialize_client_multi_mode(cluster)
+
+        self._assert_failed_closed(excinfo, problem, secrets, mock_opensearch, caplog)
+
+    # Spec Do 2: no header value from that request is applied. Before, a failed decode
+    # left the opensearch-url header (read before Authorization) in effect, and with
+    # no_auth the call went to that URL.
+    @patch('opensearch.client._create_opensearch_client')
+    @patch('opensearch.client.request_context_var')
+    @patch('opensearch.client.get_aws_region_single_mode', return_value='us-east-1')
+    def test_failed_decode_applies_no_header_value_even_with_no_auth(
+        self, mock_region, mock_request_ctx, mock_create, caplog
+    ):
+        os.environ['OPENSEARCH_NO_AUTH'] = 'true'
+        self._ctx(
+            mock_request_ctx,
+            {
+                'opensearch-url': 'https://header-cluster.example.com',
+                'aws-region': 'eu-west-1',
+                'aws-access-key-id': 'CHARHEADERKEY',
+                'authorization': 'Basic abc',
+            },
+        )
+
+        with pytest.raises(AuthenticationError) as excinfo:
+            initialize_client(baseToolArgs(opensearch_cluster_name=''))
+
+        self._assert_failed_closed(
+            excinfo,
+            'the Basic credentials are not valid base64',
+            ['abc', 'CHARHEADERKEY'],
+            mock_create,
+            caplog,
+        )
+
+    # Spec Do 2: a cluster with opensearch_no_auth fails too (an empty password, a
+    # separate check, is still skipped there).
+    @patch('opensearch.client.request_context_var')
+    @patch('opensearch.client.AsyncOpenSearch')
+    @patch('opensearch.client.get_aws_region_multi_mode', return_value='us-east-1')
+    def test_multi_mode_no_auth_cluster_unusable_header_fails(
+        self, mock_region, mock_opensearch, mock_request_ctx, caplog
+    ):
+        from opensearch.client import _initialize_client_multi_mode
+
+        self._ctx(mock_request_ctx, {'authorization': 'Basic abc'})
+
+        with pytest.raises(AuthenticationError) as excinfo:
+            _initialize_client_multi_mode(self._cluster(opensearch_no_auth=True))
+
+        self._assert_failed_closed(
+            excinfo, 'the Basic credentials are not valid base64', ['abc'], mock_opensearch, caplog
+        )
+
+    # Spec Do 2: a per-call URL in the tool arguments fails too; before, its own
+    # (args) credentials were used and the header was ignored.
+    @patch('opensearch.client.request_context_var')
+    @patch('opensearch.client.AsyncOpenSearch')
+    def test_args_url_with_unusable_header_fails(self, mock_opensearch, mock_request_ctx, caplog):
+        os.environ['OPENSEARCH_DYNAMIC_CONNECTION'] = 'true'
+        self._ctx(mock_request_ctx, {'authorization': 'Token char-opaque-token'})
+
+        with pytest.raises(AuthenticationError) as excinfo:
+            initialize_client(
+                baseToolArgs(
+                    opensearch_cluster_name='',
+                    opensearch_url='https://arg-cluster.example.com',
+                    opensearch_username='arg-user',
+                    opensearch_password='arg-password',
+                )
+            )
+
+        self._assert_failed_closed(
+            excinfo,
+            'the scheme is neither Bearer nor Basic',
+            ['char-opaque-token'],
+            mock_opensearch,
+            caplog,
+        )
+
+    # Spec Do 3: the usable forms keep today's behaviour (scheme in any case, extra
+    # spaces, a password containing ':').
+    @pytest.mark.parametrize('value, expected', USABLE, ids=USABLE_IDS)
+    @patch('opensearch.client.request_context_var')
+    @patch('opensearch.client.AsyncOpenSearch')
+    @patch('opensearch.client.get_aws_region_single_mode', return_value='us-east-1')
+    def test_usable_forms_unchanged(
+        self, mock_region, mock_opensearch, mock_request_ctx, value, expected, caplog
+    ):
+        self._ctx(mock_request_ctx, {'authorization': value})
+        mock_opensearch.return_value = Mock()
+
+        initialize_client(baseToolArgs(opensearch_cluster_name=''))
+
+        call_kwargs = mock_opensearch.call_args[1]
+        for key, expected_value in expected.items():
+            assert call_kwargs[key] == expected_value
+        if 'headers' in expected:
+            assert 'http_auth' not in call_kwargs
+        assert 'Unusable Authorization header' not in caplog.text
+
+    # Spec Do 3: no Authorization header (or one with only whitespace, read as absent
+    # as before) keeps today's behaviour: the server's own credentials.
+    @pytest.mark.parametrize('headers', [{}, {'authorization': '   '}], ids=['absent', 'blank'])
+    @patch('opensearch.client.request_context_var')
+    @patch('opensearch.client.AsyncOpenSearch')
+    @patch('opensearch.client.get_aws_region_single_mode', return_value='us-east-1')
+    def test_no_authorization_header_unchanged(
+        self, mock_region, mock_opensearch, mock_request_ctx, headers, caplog
+    ):
+        self._ctx(mock_request_ctx, headers)
+        mock_opensearch.return_value = Mock()
+
+        initialize_client(baseToolArgs(opensearch_cluster_name=''))
+
+        assert mock_opensearch.call_args[1]['http_auth'] == ('env-user', 'env-password')
+        assert 'Unusable Authorization header' not in caplog.text
+
+    # Follow-up Do 4, multi mode: the usable forms go ahead as before the fix, through
+    # the same helpers as the multi mode failing test; a usable Basic header replaces
+    # the cluster's own credentials, a Bearer one is sent instead of them.
+    @pytest.mark.parametrize('value, expected', USABLE, ids=USABLE_IDS)
+    @patch('opensearch.client.request_context_var')
+    @patch('opensearch.client.AsyncOpenSearch')
+    @patch('opensearch.client.get_aws_region_multi_mode', return_value='us-east-1')
+    def test_multi_mode_usable_forms_unchanged(
+        self, mock_region, mock_opensearch, mock_request_ctx, value, expected, caplog
+    ):
+        from opensearch.client import _initialize_client_multi_mode
+
+        self._ctx(mock_request_ctx, {'authorization': value})
+        mock_opensearch.return_value = Mock()
+        cluster = self._cluster(
+            opensearch_username='cluster-user', opensearch_password='cluster-password'
+        )
+
+        _initialize_client_multi_mode(cluster)
+
+        mock_opensearch.assert_called_once()
+        call_kwargs = mock_opensearch.call_args[1]
+        for key, expected_value in expected.items():
+            assert call_kwargs[key] == expected_value
+        if 'headers' in expected:
+            assert 'http_auth' not in call_kwargs
+        assert 'Unusable Authorization header' not in caplog.text
+
+    # Follow-up Do 4, multi mode: no Authorization header, or a blank one (read as
+    # absent), goes ahead as before the fix with the cluster's own credentials.
+    @pytest.mark.parametrize('headers', [{}, {'authorization': '   '}], ids=['absent', 'blank'])
+    @patch('opensearch.client.request_context_var')
+    @patch('opensearch.client.AsyncOpenSearch')
+    @patch('opensearch.client.get_aws_region_multi_mode', return_value='us-east-1')
+    def test_multi_mode_no_authorization_header_unchanged(
+        self, mock_region, mock_opensearch, mock_request_ctx, headers, caplog
+    ):
+        from opensearch.client import USER_AGENT, _initialize_client_multi_mode
+
+        self._ctx(mock_request_ctx, headers)
+        mock_opensearch.return_value = Mock()
+        cluster = self._cluster(
+            opensearch_username='cluster-user', opensearch_password='cluster-password'
+        )
+
+        _initialize_client_multi_mode(cluster)
+
+        mock_opensearch.assert_called_once()
+        call_kwargs = mock_opensearch.call_args[1]
+        assert call_kwargs['http_auth'] == ('cluster-user', 'cluster-password')
+        assert call_kwargs['headers'] == {'user-agent': USER_AGENT}
+        assert 'Unusable Authorization header' not in caplog.text
+
+    # Spec Do 2: an empty Basic password keeps its own, earlier check and message.
+    @patch('opensearch.client.request_context_var')
+    @patch('opensearch.client.AsyncOpenSearch')
+    @patch('opensearch.client.get_aws_region_single_mode', return_value='us-east-1')
+    def test_empty_password_keeps_its_own_error(
+        self, mock_region, mock_opensearch, mock_request_ctx
+    ):
+        self._ctx(mock_request_ctx, {'authorization': _basic(b'header-user:')})
+
+        with pytest.raises(AuthenticationError) as excinfo:
+            initialize_client(baseToolArgs(opensearch_cluster_name=''))
+
+        assert str(excinfo.value) == (
+            'Incomplete Basic credential in Authorization header: password is empty.'
+        )
+        mock_opensearch.assert_not_called()
+
+    # Follow-up Do 1: a caller who signs with their own AWS key headers and also sends
+    # an unusable Authorization header fails too. Before, the header was dropped and
+    # the call was signed with those keys (they come before any Basic credentials).
+    @pytest.mark.parametrize('mode', ['single', 'multi'])
+    @patch('opensearch.client.request_context_var')
+    @patch('opensearch.client.AsyncOpenSearch')
+    @patch('opensearch.client.get_aws_region_multi_mode', return_value='us-east-1')
+    @patch('opensearch.client.get_aws_region_single_mode', return_value='us-east-1')
+    def test_header_aws_keys_with_unusable_header_fail(
+        self,
+        mock_single_region,
+        mock_multi_region,
+        mock_opensearch,
+        mock_request_ctx,
+        mode,
+        caplog,
+    ):
+        from opensearch.client import _initialize_client_multi_mode
+
+        self._ctx(
+            mock_request_ctx,
+            {
+                'aws-region': 'eu-west-1',
+                'aws-access-key-id': 'CHARHEADERKEY',
+                'aws-secret-access-key': 'char-header-secret',
+                'authorization': 'Bearer ',
+            },
+        )
+
+        with pytest.raises(AuthenticationError) as excinfo:
+            if mode == 'single':
+                initialize_client(baseToolArgs(opensearch_cluster_name=''))
+            else:
+                _initialize_client_multi_mode(self._cluster())
+
+        self._assert_failed_closed(
+            excinfo,
+            'the Bearer token is empty',
+            ['CHARHEADERKEY', 'char-header-secret'],
+            mock_opensearch,
+            caplog,
+        )
+
+    # Follow-up Do 2: with the URL only in the tool arguments, the empty-password check
+    # is skipped, since the header credentials are not used for that URL; the call goes
+    # ahead with the tool-argument credentials, as before the fix.
+    @patch('opensearch.client.request_context_var')
+    @patch('opensearch.client.AsyncOpenSearch')
+    def test_empty_password_with_args_url_uses_args_credentials(
+        self, mock_opensearch, mock_request_ctx, caplog
+    ):
+        os.environ['OPENSEARCH_DYNAMIC_CONNECTION'] = 'true'
+        self._ctx(mock_request_ctx, {'authorization': _basic(b'header-user:')})
+        mock_opensearch.return_value = Mock()
+
+        initialize_client(
+            baseToolArgs(
+                opensearch_cluster_name='',
+                opensearch_url='https://arg-cluster.example.com',
+                opensearch_username='arg-user',
+                opensearch_password='arg-password',
+            )
+        )
+
+        mock_opensearch.assert_called_once()
+        call_kwargs = mock_opensearch.call_args[1]
+        assert call_kwargs['hosts'] == ['https://arg-cluster.example.com:443']
+        assert call_kwargs['http_auth'] == ('arg-user', 'arg-password')
+        assert 'Unusable Authorization header' not in caplog.text
+        assert 'password is empty' not in caplog.text

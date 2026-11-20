@@ -1,9 +1,9 @@
-# Behaviour changes: the MCPServer migration and the fixes before it
+# Behaviour changes: the MCPServer migration and the fixes around it
 
 This file records every behaviour change made by the work on upstream issue #34, "Switch
 from low-level MCP SDK to FastMCP" (implemented in this repository on the SDK's
-`MCPServer`), and by the bug fixes made before it, so that each can become an upstream pull
-request or issue later.
+`MCPServer`), and by the bug fixes made before and after it, so that each can become an
+upstream pull request or issue later.
 
 The characterization goldens under `tests/characterization/golden/` pin today's behaviour
 as a client sees it, so a golden diff is a behaviour change. The rule: a change that
@@ -264,6 +264,212 @@ Together the steps made no visible change: from step 15 to step 20 no golden was
 or deleted, and the only goldens added are 16b's six, which pin the duplicate-name listing
 as c71570c had it.
 
+## Fixed after the migration
+
+### A missing AWS profile fails the call instead of signing with other credentials
+
+**What changed**: Before, when the boto3 session for a named AWS profile could not be
+created (boto3's `ProfileNotFound`), the client setup logged `Failed to create boto3
+session with profile '<name>': ...` as a warning and went on with a bare session, so the
+request was signed with whatever the default credential chain found (`[default]`,
+`AWS_PROFILE` or the env keys) instead of the profile that was asked for. Now, when the
+call's auth method signs with that session (IAM role assumption or AWS credentials auth),
+it logs the same warning and fails: the tool call returns `is_error` with `Failed to
+initialize single mode client: The config profile (<name>) could not be found` (in multi
+mode `Failed to initialize multi mode client for cluster "<url>": ...`), and no client is
+built, so nothing is sent. This covers an unknown `--profile`, a cluster `profile` in the
+cluster config that does not exist, and a per-call `aws_profile` with no per-call URL. A
+call that authenticates another way (no auth, basic auth, a bearer header or AWS keys from
+headers) does not use that session and runs as before, with the same warning. When the
+profile's session fails with another error than `ProfileNotFound` (a malformed config file,
+for example), the error names the profile: `Failed to create boto3 session with profile
+'<name>': <boto3 text>`. The memory tools' own session helper (`_get_boto3_session` in
+`src/tools/memory_tools.py`) fell back the same way, so the memory index setup signed its
+AWS calls (data access policy, index creation) with the default chain; now, when the
+profile asked for (per-call `aws_profile`, `--profile` or `AWS_PROFILE`) cannot be loaded,
+`SaveMemoryTool` returns `is_error` with `Error saving memory: The config profile (<name>)
+could not be found` (through `log_tool_error`), makes no AWS call and indexes nothing; only
+the `HEAD` check for the memory index, made before the session is needed, is still sent. A
+per-call `aws_profile` with a per-call URL already failed this way (`requested profile`) and
+is unchanged, and so is a missing `AWS_PROFILE` alone, which already failed with the same
+text for every auth method (the bare session reads it too). With no profile asked for, the
+default credential chain is used as before.
+
+**Why**: Security fix, fail closed: a request is never signed with credentials other than
+the configured ones, which may be broader than the profile chosen. Found by the auth
+characterization (11), finding 6 (unknown `--profile`), and the AWS region gaps (13g, a
+cluster whose profile does not exist); kept through the migration and fixed right after it. Narrowed in a follow-up to the calls that sign with
+the profile's session, so that no existing feature breaks.
+
+**Who is affected**: Deployments that name a profile which does not exist (a typo in
+`--profile`, a cluster's `profile`, or a per-call `aws_profile`), authenticate with it (IAM
+role or AWS credentials auth, or the memory index setup) and relied, knowingly or not, on
+the default credentials signing instead; their calls now fail until the profile name is
+fixed or removed. Calls that authenticate another way (no auth, basic auth, header
+credentials) are no longer affected: they run as before, with the warning. No action is
+needed where every named profile exists.
+
+**Tests and goldens**: Unit tests in `tests/opensearch/test_client.py`
+(`TestMissingProfileFailsClosed`: both cases fail with the profile named and no client
+built, and a valid profile and the no-profile default are unchanged;
+`TestMissingProfileFailsOnlySigningPaths`: no auth, basic auth, a bearer header and AWS keys
+from headers run with the warning, IAM role and AWS credentials auth still fail;
+`TestProfileSessionErrorNamesProfile`: another error names the profile, `ProfileNotFound`
+keeps its text) and in `tests/tools/test_memory_tools.py`
+(`TestMemorySessionMissingProfile`). Goldens changed (the call now fails and sends nothing,
+where it was signed by `profile:char-west` and by `env`):
+- `gaps_aws_region/multi/cluster_profile_missing_aws_profile_env.json`
+- `gaps_aws_region/multi/cluster_profile_missing_env_keys.json`
+
+Goldens deleted (their names said the request fell back, signed by `env` and by
+`profile:default`):
+- `auth/single/sigv4_profile_cli_unknown_falls_back.json`
+- `gaps_aws_region/multi/cluster_profile_missing_default_identity.json`
+
+Goldens added (the same cases, now failing with nothing sent; the warnings are unchanged):
+- `auth/single/sigv4_profile_cli_unknown_fails.json`
+- `gaps_aws_region/multi/cluster_profile_missing_default_profile.json`
+
+The follow-up (the narrowed scope, the memory tools, the profile named) changed or deleted
+no golden. It added these (new characterization):
+- `auth/single/basic_env_profile_cli_unknown.json` and
+  `auth/multi/basic_cluster_profile_missing.json`: basic auth with an unknown `--profile`,
+  and a basic auth cluster whose `profile` does not exist; the call sends the same requests
+  as at 374eb43 (before the fix), with the warnings.
+- `gaps_memory_index/managed_domain_missing_aws_profile_fails.json` and
+  `gaps_memory_index/serverless_missing_aws_profile_fails.json`: `SaveMemoryTool` with a
+  per-call `aws_profile` that does not exist and the memory index missing; the save fails
+  with the profile named, makes no boto3 call and sends only the `HEAD` check (at 374eb43
+  the index setup's AWS calls were signed with the env keys).
+
+The comment above the `single/default_session_fails_missing_aws_profile` case in
+`tests/characterization/test_gaps_aws_region.py` now says the client setup re-raises the
+profile's own error (with the same text, so its golden is unchanged) instead of falling back
+to a bare session.
+
+### An unusable Authorization header fails the call instead of using the server's credentials
+
+**What changed**: With header auth on (`OPENSEARCH_HEADER_AUTH=true` in single mode, a
+cluster's `opensearch_header_auth` in multi mode), the header parser
+(`_get_auth_from_headers` in `src/opensearch/client.py`) dropped an `Authorization` header
+it could not use and the call went on with the server's own credentials (the env ones in
+single mode, the cluster's in multi mode): an empty Bearer token (`Bearer `), empty Basic
+credentials (`Basic `), a scheme that is neither Bearer nor Basic (or a bare token with no
+scheme), Basic credentials that are not valid base64, not UTF-8, have no `:`, or have an
+empty username (`:password`). No record was logged, except a debug record for a failed
+decode, and after a failed decode the header values read before `Authorization`
+(`opensearch-url`, `aws-region`, the AWS key headers) stayed in effect. Now each of these
+fails the call: the tool call returns `is_error` with `Error <doing>: Unusable Authorization
+header: <problem>.` (for example `the Bearer token is empty`, `the scheme is neither Bearer
+nor Basic`, `the Basic credentials are not valid base64`), never the header value; the
+client logs the warning `[HEADER AUTH] Unusable Authorization header: <problem>; failing the
+call.`; no value from that request's headers is applied and no client is built, so nothing
+is sent for the call. It fails whatever else the call carries: with no auth configured
+(`OPENSEARCH_NO_AUTH` or a cluster's `opensearch_no_auth`) and with a URL in the tool
+arguments too. A request with no `Authorization` header (or one holding only whitespace,
+read as absent as before), every usable Bearer or Basic header, and Basic credentials with
+an empty password (which already failed with `Incomplete Basic credential in Authorization
+header: password is empty.`) behave as before. That empty-password check is still skipped
+with no auth, and in single mode when the URL is given only in the tool arguments (no
+`opensearch-url` header): header credentials are never used for such a URL, so Basic
+credentials `user:` there go ahead with the credentials in the tool arguments, as before.
+
+**Why**: Security fix, fail closed: a caller who sent credentials never gets the server's
+own, which may be broader than the caller's, and a request never goes out with a mix of the
+caller's header values and the server's credentials. Found by the header auth
+characterization gaps (13a); kept through the migration
+and fixed right after it.
+
+**Who is affected**: Header auth deployments whose clients or proxies send an
+`Authorization` header the server cannot use and relied, knowingly or not, on the server's
+own credentials (or, with no auth, on the call going out unauthenticated); their calls now
+fail until the client sends a usable `Bearer <token>` or `Basic <base64 of user:password>`
+header, or no `Authorization` header at all. Callers who signed with their own
+`aws-access-key-id` and `aws-secret-access-key` headers (with a region from `aws-region` or
+the server's config) while also sending an `Authorization` header the server cannot use are
+affected too: the header was dropped and the call was signed with their keys, which come
+before any Basic credentials; now the call fails like the rest, until they send a usable
+`Authorization` header or none. No config change is needed, and none of this applies
+without header auth.
+
+**Tests and goldens**: Unit tests in `tests/opensearch/test_client.py`
+(`TestUnusableAuthorizationHeaderFailsClosed`: each unusable form fails in single and multi
+mode with the problem named, a warning, no header value in the error or the log and no
+client built; a failed decode with `opensearch-url` and AWS key headers under no auth, a no
+auth cluster, a tool-argument URL and AWS key headers (in single and multi mode) fail too;
+the usable forms, no header and a blank header are unchanged in single and multi mode, an
+empty password keeps its own error, and with a tool-argument URL goes ahead with the
+tool-argument credentials; `test_malformed_authorization_header` and
+`test_authorization_header_without_colon` now expect the failure, and read their header
+through a `Request` mock, which the parser requires). The characterization cases in
+`tests/characterization/test_gaps_header_auth.py` now expect the error. Goldens changed (the
+call now fails with the problem named and sends nothing, where it was sent with the env
+basic credentials, `env-user`; only the start-up `GET /` is left):
+- `gaps_header_auth/single/bearer_empty_token.json`
+- `gaps_header_auth/single/basic_empty_credentials.json`
+- `gaps_header_auth/single/unknown_scheme.json`
+- `gaps_header_auth/single/basic_without_colon.json`
+- `gaps_header_auth/single/basic_invalid_base64.json`
+- `gaps_header_auth/single/basic_not_utf8.json`
+
+Golden deleted (its name said the header URL was kept; the call went there with no auth):
+- `gaps_header_auth/single/basic_invalid_base64_keeps_header_url.json`
+
+Goldens added:
+- `gaps_header_auth/single/basic_invalid_base64_with_header_url.json`: the same case, now
+  failing with nothing sent to the header URL.
+- `gaps_header_auth/single/basic_empty_username.json`: Basic credentials `:password`, now
+  failing with nothing sent (before the fix, the call was sent with `env-user`).
+
+### A serverless data access policy deleted during the memory index setup is not replaced
+
+**What changed**: On OpenSearch Serverless, the memory index setup
+(`_ensure_aoss_data_access_policy` in `src/tools/memory_tools.py`) reads the
+`mcp-memory-access` data access policy and, when it does not list the caller, adds the
+caller and updates it at the version read. When the policy was deleted between the read and
+the update, `UpdateAccessPolicy` answered `ResourceNotFoundException`, the handler meant for
+the read caught it, and a new policy was created for the caller alone: the principals read
+before were dropped with no record but the usual `Creating AOSS data access policy ...`
+warning, and the memory index was created and the memory saved. Now no policy is created:
+the setup logs the warning `AOSS data access policy "mcp-memory-access" was deleted between
+its read and its update; not creating a new one, which would drop the principals it
+listed.` and `SaveMemoryTool` returns `is_error` with `Error saving memory: AOSS data
+access policy "mcp-memory-access" was deleted between its read and its update; no new
+policy was created. Retry the call, or recreate the policy with the principals it needs.`
+(through `log_tool_error`); the index is not created and the memory is not indexed. An
+update error whose text names `ResourceNotFoundException` (the same test the read uses)
+counts as the same case. A policy that does not exist at the first read is still created
+for the caller, a policy that lists the caller is left alone, a policy that does not is
+still updated, and any other update error is still only warned about.
+
+**Why**: Security fix, fail closed: the memory index setup never narrows or widens access
+silently, and replacing a policy that was read with a caller-only one dropped every other
+principal it listed. Found by the memory index characterization gaps (13l); kept through
+the migration and fixed right after it.
+
+**Who is affected**: Serverless deployments with the memory tools on whose
+`mcp-memory-access` policy is deleted while a first save is setting up the memory index;
+that save now fails and can be retried (a retry finds no policy and creates one for the
+caller, as a first save always has), or the policy can be recreated with the principals it
+needs. No config or client change is needed.
+
+**Tests and goldens**: Unit tests in `tests/tools/test_memory_tools.py`
+(`TestAossPolicyDeletedBetweenReadAndUpdate`: the update answering not found, modeled or by
+its message, creates no policy, raises the error naming the policy and logs one warning;
+`SaveMemoryTool` returns it through `log_tool_error` and indexes nothing; a policy missing
+at the first read is still created, a policy without the caller is still updated, and
+another update error is still only warned about). The characterization case in
+`tests/characterization/test_gaps_memory_index.py` now expects the failure, and the module
+docstring says this failure is not swallowed.
+
+Golden deleted (its name said a policy was created; the call created a caller-only policy,
+created the index and saved the memory):
+- `gaps_memory_index/serverless_policy_update_not_found_creates_policy.json`
+
+Golden added (the same case, now failing after `UpdateAccessPolicy` with the warning, no
+`CreateAccessPolicy` and no `CreateIndex`, and only the `HEAD` check sent):
+- `gaps_memory_index/serverless_policy_update_not_found_fails.json`
+
 ## Performance: tools/call timing after step 16
 
 The host parity run at 18b7002 (2026-11-20) found the single-client concurrency integration
@@ -439,19 +645,6 @@ migration. Each is a candidate for an upstream issue.
 
 ### Security-relevant
 
-- **Fix right after the migration.** A missing AWS profile signs with other credentials:
-  in multi-cluster mode, a cluster whose `aws_profile` does not exist only warns and is
-  signed with other credentials (`[default]`, `AWS_PROFILE` or env keys) (13g); an unknown
-  `--profile` likewise only logs a warning and falls back to the default credential chain
-  (11, finding 6).
-- **Fix right after the migration.** With header auth, an `Authorization` header that
-  cannot be used (an empty Bearer token, an unknown scheme, Basic without `:`, or a failed
-  base64 decode) is dropped without a log record and the server falls back to its own
-  credentials; after a failed base64 decode, header values read before `Authorization` stay
-  in effect (13a).
-- **Fix right after the migration.** Serverless memory index policy race: if the
-  data-access policy is deleted between read and update, a new policy is created for the
-  caller alone and the principals read before are dropped, silently narrowing access (13l).
 - No DNS-rebinding protection on SSE and streamable HTTP: a request with
   `Host: example.com` or `Origin: http://evil.example` is served on `POST /mcp` and
   `GET /sse`. The migration keeps it off explicitly for parity; adding protection would be

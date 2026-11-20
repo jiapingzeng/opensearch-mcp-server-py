@@ -12,7 +12,8 @@ OpenSearch, and only then is the memory indexed.
   (``_ensure_aoss_data_access_policy``): STS ``GetCallerIdentity`` (an assumed-role ARN is
   turned into its IAM role ARN), ``BatchGetCollection`` for the collection name,
   ``GetAccessPolicy``, then ``UpdateAccessPolicy`` or ``CreateAccessPolicy`` as needed; every
-  failure after the collection lookup is logged and swallowed. Then
+  failure after the collection lookup is logged and swallowed, except an update that finds
+  the policy gone, which fails the save. Then
   ``opensearchserverless`` ``CreateIndex``, where a conflict or an "already exists" error
   counts as success.
 - On a managed domain (``AWS_OPENSEARCH_DOMAIN_NAME``) the tool calls ``opensearch``
@@ -293,17 +294,18 @@ SERVERLESS_CASES = (
         ),
         (*POLICY_OPS, 'UpdateAccessPolicy', 'CreateIndex'),
     ),
-    # characterization: current behaviour. The update answers ResourceNotFoundException
-    # (the policy went away after it was read): the handler meant for the lookup catches it,
-    # so a new policy is created for the caller alone, without the principals read before.
+    # The update answers ResourceNotFoundException (the policy went away after it was read):
+    # no new policy is created (one for the caller alone would drop the principals read
+    # before), a warning names the policy and the save fails; the index is not created.
     Case(
-        'policy_update_not_found_creates_policy',
+        'policy_update_not_found_fails',
         replacing(
             FIRST_SAVE,
             existing_policy([[OTHER_ROLE_ARN]]),
             Fail(AOSS, 'UpdateAccessPolicy', 'ResourceNotFoundException', 'Policy not found'),
         ),
-        (*POLICY_OPS, 'UpdateAccessPolicy', 'CreateAccessPolicy', 'CreateIndex'),
+        (*POLICY_OPS, 'UpdateAccessPolicy'),
+        indexed=False,
     ),
     # Another error whose text names ResourceNotFoundException counts as no policy.
     Case(
@@ -552,3 +554,65 @@ async def test_managed_domain_create_index(
     assert {'level': level, 'logger': 'tools.memory_tools', 'message': message} in recorded['logs']
     assert no_network == []
     golden(f'{AREA}/managed_domain_create_index_{reply_id}', normalize(recorded))
+
+
+# ---------------------------------------------------------------------------
+# a per-call aws_profile that cannot be loaded
+# ---------------------------------------------------------------------------
+
+MISSING_PROFILE = 'char-no-such-profile'
+# Per-call connection overrides such as aws_profile are accepted in dynamic mode only.
+DYNAMIC = {'OPENSEARCH_DYNAMIC_CONNECTION': 'true'}
+MISSING_PROFILE_ARGS = {**SAVE_ARGS, 'aws_profile': MISSING_PROFILE}
+
+
+@pytest.mark.parametrize(
+    'backend, env', [('managed_domain', DOMAIN_ENV), ('serverless', SERVERLESS_ENV)]
+)
+async def test_missing_per_call_aws_profile_fails(
+    backend,
+    env,
+    memory_enabled_session,
+    boto3_stub,
+    fake_opensearch,
+    no_network,
+    golden,
+    normalize,
+):
+    # The memory index is missing, so the save would create it through boto3 with the
+    # per-call aws_profile, which does not exist. The save fails with the profile named
+    # (log_tool_error, is_error) and makes no boto3 call: before the fix the session fell
+    # back to the default credential chain (here the fake env keys), which signed the index
+    # setup's AWS calls. The OpenSearch client has no auth, so it does not use the profile
+    # (it logs its warning) and the HEAD check is still sent; the memory is not indexed.
+    first_save_routes(fake_opensearch)
+
+    async with memory_enabled_session(
+        env={**env, **DYNAMIC, **boto3_stub.env}, args=SERVER_ARGS
+    ) as session:
+        await session.initialize()
+        requests_before = len(session.opensearch_requests())
+        calls_before = len(session.boto3_calls())
+        result = await session.call_tool(TOOL, MISSING_PROFILE_ARGS)
+        requests = session.opensearch_requests()[requests_before:]
+        calls = session.boto3_calls()[calls_before:]
+    # Read once the server has exited, so stderr is complete.
+    logs = log_records(session.stderr)
+    recorded = {
+        'boto3_replies': [],
+        'call': {'name': TOOL, 'arguments': MISSING_PROFILE_ARGS},
+        'result': result,
+        'boto3_calls': calls,
+        'requests': requests,
+        'logs': logs,
+    }
+
+    assert boto3_stub.unmatched == []
+    assert boto3_stub.calls == [] and calls == []
+    assert request_lines(recorded) == [f'HEAD /{MEMORY_INDEX}']
+    assert result['isError'] is True
+    assert result['content'][0]['text'] == (
+        f'Error saving memory: The config profile ({MISSING_PROFILE}) could not be found'
+    )
+    assert no_network == []
+    golden(f'{AREA}/{backend}_missing_aws_profile_fails', normalize(recorded))

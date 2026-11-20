@@ -1,0 +1,46 @@
+{
+  "boto3_calls": [],
+  "boto3_replies": [],
+  "call": {
+    "arguments": {
+      "aws_profile": "char-no-such-profile",
+      "memory": "User prefers vegetarian food",
+      "user_id": "user-123"
+    },
+    "name": "SaveMemoryTool"
+  },
+  "logs": [
+    {
+      "event_type": "tool_error",
+      "exception_type": "ProfileNotFound",
+      "level": "ERROR",
+      "logger": "tools.tool_logging",
+      "message": "Tool error: SaveMemoryTool - saving memory (ProfileNotFound)",
+      "status": "error",
+      "tool_name": "SaveMemoryTool"
+    }
+  ],
+  "requests": [
+    {
+      "auth": {
+        "kind": "none"
+      },
+      "body": null,
+      "body_format": "none",
+      "host": "http://fake-opensearch.invalid:9200",
+      "method": "HEAD",
+      "params": {},
+      "path": "/agent-memory"
+    }
+  ],
+  "result": {
+    "content": [
+      {
+        "text": "Error saving memory: The config profile (char-no-such-profile) could not be found",
+        "type": "text"
+      }
+    ],
+    "isError": true,
+    "resultType": "complete"
+  }
+}

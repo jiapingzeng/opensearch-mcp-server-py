@@ -478,12 +478,19 @@ SINGLE_CASES = [
         env={**AWS_PROFILES, 'AWS_PROFILE': 'char-a'},
         profile='char-b',
     ),
-    # characterization: current behaviour. --profile wins over AWS_PROFILE for the credentials
-    # and the region, but a profile that does not exist only logs a warning and the client
-    # falls back to the default session.
+    # A --profile that does not exist fails the call with the profile named (the warning is
+    # still logged); nothing is sent and the env keys are not used (finding 6, fixed).
     Case(
-        'single/sigv4_profile_cli_unknown_falls_back',
+        'single/sigv4_profile_cli_unknown_fails',
         env={**AWS_PROFILES, **AWS_ENV},
+        profile='no-such-profile',
+        is_error=True,
+    ),
+    # The same unknown --profile with basic auth, which does not use the profile's session:
+    # the call runs as before the fix (the warning is still logged).
+    Case(
+        'single/basic_env_profile_cli_unknown',
+        env={**AWS_PROFILES, **BASIC_ENV},
         profile='no-such-profile',
     ),
     Case(
@@ -908,6 +915,19 @@ MULTI_CASES = [
         clusters=CLUSTERS,
         env={**AWS_PROFILES, 'AWS_PROFILE': 'char-a'},
         arguments=on('aws-cluster'),
+    ),
+    # A basic auth cluster whose profile does not exist: basic auth does not use the
+    # profile's session, so the call runs as before the fix (the warning is still logged).
+    Case(
+        'multi/basic_cluster_profile_missing',
+        clusters={
+            'basic-missing-profile-cluster': {
+                **CLUSTERS['basic-cluster'],
+                'profile': 'no-such-profile',
+            },
+        },
+        env=AWS_PROFILES,
+        arguments=on('basic-missing-profile-cluster'),
     ),
     # Environment auth settings are not read in multi mode; AWS credentials still are.
     Case(

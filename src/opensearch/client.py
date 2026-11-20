@@ -19,6 +19,7 @@ from .connection import (
     OpenSearchClientError,
 )
 from botocore.credentials import Credentials
+from botocore.exceptions import ProfileNotFound
 from contextlib import asynccontextmanager
 from http.client import HTTP_PORT, HTTPS_PORT
 from mcp_server_opensearch.client_context import request_context_var
@@ -27,7 +28,7 @@ from mcp_server_opensearch.global_state import get_mode, get_profile
 from opensearchpy import AsyncOpenSearch, AWSV4SignerAsyncAuth
 from starlette.requests import Request
 from tools.tool_params import baseToolArgs
-from typing import Any, AsyncIterator, Dict, Optional
+from typing import Any, AsyncIterator, Dict, NoReturn, Optional
 from urllib.parse import ParseResult, urlparse, urlunparse
 
 
@@ -61,6 +62,26 @@ class ConfigurationError(OpenSearchClientError):
     """Exception raised when configuration is invalid."""
 
     pass
+
+
+class ProfileSessionError(OpenSearchClientError):
+    """Exception raised when a named AWS profile's boto3 session cannot be created."""
+
+    pass
+
+
+def raise_profile_session_error(profile: str, error: Exception) -> NoReturn:
+    """Raise the error for ``boto3.Session(profile_name=profile)`` having failed with ``error``.
+
+    botocore's ``ProfileNotFound`` names the profile already and is raised as it is. Any
+    other error (a malformed config file, for example) may name only the file, so it is
+    raised as a ``ProfileSessionError`` that names the profile.
+    """
+    if isinstance(error, ProfileNotFound):
+        raise error
+    raise ProfileSessionError(
+        f"Failed to create boto3 session with profile '{profile}': {error}"
+    ) from error
 
 
 # Public API Functions
@@ -706,6 +727,70 @@ def _initialize_client_multi_mode(cluster_info: ClusterInfo) -> AsyncOpenSearch:
         )
 
 
+class _AwsSession:
+    """The boto3 session the AWS signing paths of ``_create_opensearch_client`` use.
+
+    The session is built up front, as before. If it cannot be built, the error is kept
+    and ``require()``, the only way to reach the session, raises it. So a path fails only
+    if it uses the session, whatever the auth branches look like, and no path can sign
+    with other credentials in its place. A path that does not sign with the session
+    calls ``not_used()`` instead and goes on.
+    """
+
+    def __init__(self, profile: str, require_named_profile: bool) -> None:
+        self._profile = profile
+        self._session: Optional[boto3.Session] = None
+        self._error: Optional[Exception] = None
+        self._raised: Optional[BaseException] = None
+        try:
+            self._session = boto3.Session(profile_name=profile) if profile else boto3.Session()
+        except Exception as e:
+            # Falling back to a bare session here would swap the chosen profile for
+            # other credentials (the default chain), so fail instead.
+            if require_named_profile:
+                raise AuthenticationError(
+                    f"Failed to create boto3 session with the requested profile '{profile}': {e}"
+                )
+            logger.warning(f"Failed to create boto3 session with profile '{profile}': {e}")
+            self._error = e
+
+    def require(self) -> boto3.Session:
+        """Return the session for a path that signs with it, or raise why it failed.
+
+        The caller wraps the error as a ConfigurationError naming the profile.
+        """
+        if self._error is None:
+            return self._session
+        try:
+            if self._profile:
+                raise_profile_session_error(self._profile, self._error)
+            raise self._error
+        except Exception as e:
+            self._raised = e
+            raise
+
+    def not_used(self) -> None:
+        """Mark a path that never signs with the session: a failed one does not fail it.
+
+        The bare session is still built, as before, so a missing AWS_PROFILE fails the
+        call the same way; it is dropped, never used to sign.
+        """
+        if self._error is None:
+            return
+        try:
+            boto3.Session()
+        except Exception as e:
+            self._raised = e
+            raise
+
+    def raised(self, error: BaseException) -> bool:
+        """Whether ``error`` came from ``require()`` or ``not_used()``.
+
+        Such an error is raised as it is: the auth chain must not wrap it.
+        """
+        return error is self._raised
+
+
 def _create_opensearch_client(
     opensearch_url: str,
     opensearch_username: str = '',
@@ -841,23 +926,17 @@ def _create_opensearch_client(
     else:
         logger.info('Configuring OpenSearch client with no response size limit')
 
-    # Create boto3 session
-    try:
-        session = boto3.Session(profile_name=profile) if profile else boto3.Session()
-    except Exception as e:
-        # Falling back to a bare session here would swap the caller's chosen
-        # profile for the server's own credentials, so fail instead.
-        if require_named_profile:
-            raise AuthenticationError(
-                f"Failed to create boto3 session with the requested profile '{profile}': {e}"
-            )
-        logger.warning(f"Failed to create boto3 session with profile '{profile}': {e}")
-        session = boto3.Session()
+    # Create boto3 session. Each auth branch below starts by saying whether it signs with
+    # it: `aws_session.require()` (fails if the session could not be built) or
+    # `aws_session.not_used()`. Both come first in the branch, outside its own try, so a
+    # session error is raised before anything else the branch does, and as it is.
+    aws_session = _AwsSession(profile, require_named_profile)
 
     # Authentication logic with proper error handling
     try:
         # 1. No authentication
         if opensearch_no_auth:
+            aws_session.not_used()
             logger.info('[NO AUTH] Attempting connection without authentication')
             try:
                 return AsyncOpenSearch(**client_kwargs)
@@ -867,6 +946,7 @@ def _create_opensearch_client(
 
         # 2. Header-based Authorization (Bearer token)
         if bearer_auth_header:
+            aws_session.not_used()
             logger.info('[HEADER AUTH] Using Authorization Bearer header')
             try:
                 client_kwargs['headers'] = {'Authorization': bearer_auth_header}
@@ -881,6 +961,7 @@ def _create_opensearch_client(
 
         # 3. Header-based AWS credentials authentication (highest priority when provided)
         if aws_access_key_id and aws_secret_access_key and aws_region:
+            aws_session.not_used()
             logger.info('[HEADER AUTH] Using AWS credentials from headers')
             try:
                 if not aws_region or (isinstance(aws_region, str) and not aws_region.strip()):
@@ -903,6 +984,8 @@ def _create_opensearch_client(
 
         # 4. IAM role authentication
         if iam_arn and iam_arn.strip():
+            # The STS call that assumes the role is signed with the session.
+            session = aws_session.require()
             # With no caller profile, `session` holds the server's own credentials,
             # so assuming a role through it aims them at the caller's host.
             if forbid_ambient_fallback:
@@ -938,6 +1021,7 @@ def _create_opensearch_client(
 
         # 5. Basic authentication
         if opensearch_username and opensearch_password:
+            aws_session.not_used()
             logger.info(f'[BASIC AUTH] Using basic authentication for user: {opensearch_username}')
             try:
                 client_kwargs['http_auth'] = (opensearch_username.strip(), opensearch_password)
@@ -947,6 +1031,7 @@ def _create_opensearch_client(
                 raise AuthenticationError(f'Failed to connect with basic authentication: {e}')
 
         # 6. AWS credentials authentication (ambient / profile session)
+        session = aws_session.require()
         # Refuse rather than let a caller borrow the server's own identity.
         if forbid_ambient_fallback:
             raise AuthenticationError(
@@ -979,6 +1064,9 @@ def _create_opensearch_client(
     except AuthenticationError:
         raise
     except Exception as e:
+        # The session's own error is expected; the caller names the profile.
+        if aws_session.raised(e):
+            raise
         logger.error(f'Unexpected error during authentication: {e}')
         raise AuthenticationError(f'Unexpected authentication error: {e}')
 
@@ -1161,6 +1249,11 @@ def _get_auth_from_headers() -> Dict[str, Optional[str]]:
         - opensearch_password: Password from Basic auth (Authorization header)
         - bearer_auth_header: Authorization Bearer header value (if provided)
         All values are None if headers are not available or not set.
+
+    Raises:
+        AuthenticationError: If an ``Authorization`` header is present but cannot be
+            used. The call then fails: no value from these headers is applied, and the
+            server's own credentials are not used in its place.
     """
     result: Dict[str, Optional[str]] = {
         'opensearch_url': None,
@@ -1187,28 +1280,58 @@ def _get_auth_from_headers() -> Dict[str, Optional[str]]:
             result['aws_session_token'] = headers.get('aws-session-token', '').strip() or None
             result['aws_service_name'] = headers.get('aws-service-name', '').strip() or None
 
-            # Extract auth from Authorization header
+            # Extract auth from Authorization header. The value is stripped, so an
+            # empty 'Bearer ' or 'Basic ' arrives as the bare scheme.
             auth_header = headers.get('authorization', '').strip()
             if auth_header:
-                auth_header_lower = auth_header.lower()
-                if auth_header_lower.startswith('bearer '):
-                    token = auth_header[7:].strip()
-                    if token:
-                        result['bearer_auth_header'] = f'Bearer {token}'
-                elif auth_header_lower.startswith('basic '):
+                scheme, _, credentials = auth_header.partition(' ')
+                scheme = scheme.lower()
+                credentials = credentials.strip()
+                if scheme == 'bearer':
+                    if not credentials:
+                        _reject_authorization_header('the Bearer token is empty')
+                    result['bearer_auth_header'] = f'Bearer {credentials}'
+                elif scheme == 'basic':
                     import base64
 
-                    # Extract the base64 encoded credentials
-                    encoded_credentials = auth_header[6:]  # Skip 'Basic '
-                    decoded_bytes = base64.b64decode(encoded_credentials)
-                    decoded_credentials = decoded_bytes.decode('utf-8')
+                    if not credentials:
+                        _reject_authorization_header('the Basic credentials are empty')
+                    try:
+                        decoded_bytes = base64.b64decode(credentials)
+                    except ValueError:
+                        _reject_authorization_header('the Basic credentials are not valid base64')
+                    try:
+                        decoded_credentials = decoded_bytes.decode('utf-8')
+                    except UnicodeDecodeError:
+                        _reject_authorization_header('the Basic credentials are not UTF-8')
 
-                    # Split into username and password
-                    if ':' in decoded_credentials:
-                        username, password = decoded_credentials.split(':', 1)
-                        result['opensearch_username'] = username
-                        result['opensearch_password'] = password
+                    # Split into username and password. An empty password is left to
+                    # the caller's own check, which names it.
+                    username, colon, password = decoded_credentials.partition(':')
+                    if not colon:
+                        _reject_authorization_header(
+                            "the Basic credentials have no ':' between username and password"
+                        )
+                    if not username:
+                        _reject_authorization_header('the Basic username is empty')
+                    result['opensearch_username'] = username
+                    result['opensearch_password'] = password
+                else:
+                    _reject_authorization_header('the scheme is neither Bearer nor Basic')
+    except AuthenticationError:
+        raise
     except Exception as e:
         logger.debug(f'Could not read headers from request context: {e}')
 
     return result
+
+
+def _reject_authorization_header(problem: str) -> NoReturn:
+    """Fail the call for an Authorization header that cannot be used.
+
+    Before, such a header was dropped and the call went on with the server's own
+    credentials. ``problem`` names what is wrong with it, never the header value. The
+    decode error it is raised from is not chained: its object holds the decoded value.
+    """
+    logger.warning(f'[HEADER AUTH] Unusable Authorization header: {problem}; failing the call.')
+    raise AuthenticationError(f'Unusable Authorization header: {problem}.') from None

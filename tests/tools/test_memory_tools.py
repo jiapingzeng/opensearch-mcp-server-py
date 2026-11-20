@@ -924,3 +924,385 @@ class TestEnsureMemoryIndexCreateIndex:
                 'indexSchema': MEMORY_INDEX_SCHEMA,
             }
         ]
+
+
+class TestMemorySessionMissingProfile:
+    """``_get_boto3_session``: a profile that was asked for but cannot be loaded fails.
+
+    Before, the helper fell back to ``boto3.Session()``, so the memory index setup signed
+    its AWS calls (data access policy, index creation) with the default credential chain
+    instead of the profile asked for (per-call ``aws_profile``, ``--profile`` or
+    ``AWS_PROFILE``).
+    """
+
+    MISSING = 'char-no-such-profile'
+
+    @pytest.fixture(autouse=True)
+    def _env(self, monkeypatch):
+        from mcp_server_opensearch.global_state import get_profile, set_profile
+
+        for name in (
+            'AWS_PROFILE',
+            'OPENSEARCH_URL',
+            'AWS_OPENSEARCH_SERVERLESS',
+            'AWS_OPENSEARCH_COLLECTION_ID',
+            'MEMORY_INDEX_NAME',
+        ):
+            monkeypatch.delenv(name, raising=False)
+        monkeypatch.setenv('AWS_OPENSEARCH_DOMAIN_NAME', 'agent-domain')
+        previous_profile = get_profile()
+        set_profile('')
+        yield
+        set_profile(previous_profile)
+
+    def _stub_sessions(self, error=None):
+        """``boto3.Session`` stand-in: the default chain builds, a named profile raises."""
+        from botocore.exceptions import ProfileNotFound
+
+        default_session = Mock(name='default-chain-session', region_name='eu-west-1')
+
+        def session(profile_name=None, **kwargs):
+            if profile_name is None:
+                return default_session
+            if profile_name == 'char-a':
+                return Mock(name='char-a-session', region_name='eu-west-1')
+            raise error or ProfileNotFound(profile=profile_name)
+
+        return Mock(side_effect=session), default_session
+
+    @pytest.mark.parametrize('source', ['per_call', 'cli', 'aws_profile_env'])
+    def test_missing_profile_raises_instead_of_default_chain(self, source, monkeypatch):
+        from botocore.exceptions import ProfileNotFound
+        from mcp_server_opensearch.global_state import set_profile
+        from tools.memory_tools import _get_boto3_session
+
+        override = None
+        if source == 'per_call':
+            override = self.MISSING
+        elif source == 'cli':
+            set_profile(self.MISSING)
+        else:
+            monkeypatch.setenv('AWS_PROFILE', self.MISSING)
+        session_cls, _ = self._stub_sessions()
+
+        with patch('boto3.Session', session_cls):
+            with pytest.raises(ProfileNotFound) as excinfo:
+                _get_boto3_session(override)
+
+        # The error names the profile, and no bare session was built.
+        assert str(excinfo.value) == f'The config profile ({self.MISSING}) could not be found'
+        assert session_cls.call_args_list == [((), {'profile_name': self.MISSING})]
+
+    def test_generic_session_error_names_profile(self):
+        from opensearch.client import ProfileSessionError
+        from tools.memory_tools import _get_boto3_session
+
+        boto3_text = 'Unable to parse config file: /char/aws/config'
+        session_cls, _ = self._stub_sessions(error=Exception(boto3_text))
+
+        with patch('boto3.Session', session_cls):
+            with pytest.raises(ProfileSessionError) as excinfo:
+                _get_boto3_session(self.MISSING)
+
+        assert str(excinfo.value) == (
+            f"Failed to create boto3 session with profile '{self.MISSING}': {boto3_text}"
+        )
+        assert session_cls.call_args_list == [((), {'profile_name': self.MISSING})]
+
+    def test_valid_profile_is_used(self):
+        from tools.memory_tools import _get_boto3_session
+
+        session_cls, _ = self._stub_sessions()
+
+        with patch('boto3.Session', session_cls):
+            session = _get_boto3_session('char-a')
+
+        assert session._extract_mock_name() == 'char-a-session'
+
+    def test_no_profile_keeps_default_chain(self):
+        from tools.memory_tools import _get_boto3_session
+
+        session_cls, default_session = self._stub_sessions()
+
+        with patch('boto3.Session', session_cls):
+            assert _get_boto3_session() is default_session
+
+        assert session_cls.call_args_list == [((), {})]
+
+    @pytest.mark.parametrize(
+        'error, expected',
+        [
+            (None, f'The config profile ({MISSING}) could not be found'),
+            (
+                Exception('Unable to parse config file: /char/aws/config'),
+                f"Failed to create boto3 session with profile '{MISSING}': "
+                'Unable to parse config file: /char/aws/config',
+            ),
+        ],
+        ids=['profile_not_found', 'generic_error'],
+    )
+    async def test_save_with_missing_per_call_profile_fails_without_aws_calls(
+        self, error, expected
+    ):
+        """SaveMemoryTool: the error comes back through log_tool_error, nothing is sent."""
+        from tools.memory_tools import SaveMemoryArgs, save_memory_tool
+        from tools.tool_logging import log_tool_error
+
+        os_client = AsyncMock()
+        os_client.__aenter__ = AsyncMock(return_value=os_client)
+        os_client.__aexit__ = AsyncMock(return_value=False)
+        os_client.indices.exists = AsyncMock(return_value=False)
+        session_cls, default_session = self._stub_sessions(error=error)
+        args = SaveMemoryArgs(
+            memory='User prefers vegetarian food',
+            opensearch_cluster_name='',
+            aws_profile=self.MISSING,
+        )
+
+        with (
+            patch('opensearch.client.get_opensearch_client', return_value=os_client),
+            patch('boto3.Session', session_cls),
+            patch('tools.memory_tools.log_tool_error', wraps=log_tool_error) as logged,
+        ):
+            result = await save_memory_tool(args)
+
+        assert result == [
+            {'type': 'text', 'text': f'Error saving memory: {expected}', 'is_error': True}
+        ]
+        logged.assert_called_once()
+        # No bare session, so no AWS client and no AWS call; the memory is not indexed.
+        assert session_cls.call_args_list == [((), {'profile_name': self.MISSING})]
+        default_session.client.assert_not_called()
+        os_client.index.assert_not_called()
+
+
+class TestAossPolicyDeletedBetweenReadAndUpdate:
+    """``_ensure_aoss_data_access_policy`` when the policy goes away after it was read.
+
+    Before the fix, ``update_access_policy`` answering ResourceNotFoundException was caught
+    by the handler meant for the lookup, so a new policy was created for the caller alone and
+    the principals read before were dropped without a word (13l). Now no policy is created:
+    a warning names the policy and the save fails through ``log_tool_error``. A policy that
+    is missing at the first read is still created for the caller, and a policy that does not
+    list the caller is still updated.
+
+    Each test uses real boto3 clients (fake static keys) with ``botocore.stub.Stubber``, so
+    nothing is sent over the network.
+    """
+
+    REGION = 'eu-west-1'
+    ACCOUNT = '123456789012'
+    COLLECTION_ID = 'k2x9memcoll'
+    COLLECTION_NAME = 'agent-memories'
+    INDEX = 'agent-memory'
+    POLICY = 'mcp-memory-access'
+    POLICY_VERSION = 'MTU3NzgzNjgwMDAwMF8x'
+    ROLE_ARN = f'arn:aws:iam::{ACCOUNT}:role/MemoryWriter'
+    OTHER_ROLE_ARN = f'arn:aws:iam::{ACCOUNT}:role/SearchReader'
+
+    @pytest.fixture(autouse=True)
+    def _env(self, monkeypatch):
+        for name in ('OPENSEARCH_URL', 'AWS_OPENSEARCH_DOMAIN_NAME', 'MEMORY_INDEX_NAME'):
+            monkeypatch.delenv(name, raising=False)
+        monkeypatch.setenv('AWS_OPENSEARCH_SERVERLESS', 'true')
+        monkeypatch.setenv('AWS_OPENSEARCH_COLLECTION_ID', self.COLLECTION_ID)
+
+    def _stubbed(self):
+        """A session whose sts and opensearchserverless clients are stubbed real clients.
+
+        Returns the session, the aoss stubber and the aoss operations called, in order
+        (recorded before botocore validates the parameters).
+        """
+        import boto3
+        from botocore.stub import Stubber
+
+        session = boto3.Session(
+            aws_access_key_id='testing',
+            aws_secret_access_key='testing',
+            region_name=self.REGION,
+        )
+        sts = session.client('sts', region_name=self.REGION)
+        aoss = session.client('opensearchserverless', region_name=self.REGION)
+        operations = []
+        aoss.meta.events.register(
+            'before-parameter-build.opensearchserverless',
+            lambda model, **kwargs: operations.append(model.name),
+        )
+        sts_stubber = Stubber(sts)
+        sts_stubber.add_response(
+            'get_caller_identity',
+            {
+                'UserId': 'AIDAFAKEID:unit',
+                'Account': self.ACCOUNT,
+                'Arn': f'arn:aws:sts::{self.ACCOUNT}:assumed-role/MemoryWriter/unit',
+            },
+        )
+        sts_stubber.activate()
+        aoss_stubber = Stubber(aoss)
+        aoss_stubber.add_response(
+            'batch_get_collection',
+            {'collectionDetails': [{'id': self.COLLECTION_ID, 'name': self.COLLECTION_NAME}]},
+        )
+        aoss_stubber.activate()
+        clients = {'sts': sts, 'opensearchserverless': aoss}
+        session.client = Mock(side_effect=lambda service, **kwargs: clients[service])
+        return session, aoss, aoss_stubber, operations
+
+    def _policy(self, principals):
+        return {
+            'accessPolicyDetail': {
+                'type': 'data',
+                'name': self.POLICY,
+                'policyVersion': self.POLICY_VERSION,
+                'policy': [
+                    {
+                        'Rules': [
+                            {
+                                'Resource': [f'index/{self.COLLECTION_NAME}/*'],
+                                'Permission': ['aoss:ReadDocument'],
+                                'ResourceType': 'index',
+                            }
+                        ],
+                        'Principal': principals,
+                    }
+                ],
+            }
+        }
+
+    def _ensure_policy(self, session, aoss):
+        from tools.memory_tools import _ensure_aoss_data_access_policy
+
+        return _ensure_aoss_data_access_policy(
+            session, aoss, self.COLLECTION_ID, self.REGION, self.INDEX
+        )
+
+    @pytest.mark.parametrize(
+        'code, message',
+        [
+            ('ResourceNotFoundException', 'Policy not found'),
+            ('ValidationException', 'ResourceNotFoundException: no data policy'),
+        ],
+        ids=['modeled', 'by_message'],
+    )
+    def test_policy_deleted_before_update_creates_no_policy(self, code, message, caplog):
+        """13l race: the update answers not found; no caller-only policy, an error instead."""
+        from tools.memory_tools import AccessPolicyDeletedError
+
+        session, aoss, stubber, operations = self._stubbed()
+        stubber.add_response('get_access_policy', self._policy([self.OTHER_ROLE_ARN]))
+        stubber.add_client_error(
+            'update_access_policy', service_error_code=code, service_message=message
+        )
+
+        with caplog.at_level('WARNING', logger='tools.memory_tools'):
+            with pytest.raises(AccessPolicyDeletedError) as excinfo:
+                self._ensure_policy(session, aoss)
+
+        # No CreateAccessPolicy: the principals read before are not silently dropped.
+        assert operations == ['BatchGetCollection', 'GetAccessPolicy', 'UpdateAccessPolicy']
+        stubber.assert_no_pending_responses()
+        assert f'"{self.POLICY}"' in str(excinfo.value)
+        assert 'no new policy was created' in str(excinfo.value)
+        warnings = [r for r in caplog.records if r.levelname == 'WARNING']
+        assert len(warnings) == 1
+        assert f'"{self.POLICY}"' in warnings[0].getMessage()
+
+    async def test_save_fails_through_log_tool_error_when_policy_deleted(self):
+        """13l race through SaveMemoryTool: is_error via log_tool_error, nothing created."""
+        from tools.memory_tools import SaveMemoryArgs, save_memory_tool
+        from tools.tool_logging import log_tool_error
+
+        session, aoss, stubber, operations = self._stubbed()
+        stubber.add_response('get_access_policy', self._policy([self.OTHER_ROLE_ARN]))
+        stubber.add_client_error(
+            'update_access_policy',
+            service_error_code='ResourceNotFoundException',
+            service_message='Policy not found',
+        )
+        os_client = AsyncMock()
+        os_client.__aenter__ = AsyncMock(return_value=os_client)
+        os_client.__aexit__ = AsyncMock(return_value=False)
+        os_client.indices.exists = AsyncMock(return_value=False)
+        args = SaveMemoryArgs(
+            memory='User prefers vegetarian food',
+            opensearch_cluster_name='',
+            aws_region=self.REGION,
+        )
+
+        with (
+            patch('opensearch.client.get_opensearch_client', return_value=os_client),
+            patch('tools.memory_tools._get_boto3_session', return_value=session),
+            patch('tools.memory_tools.log_tool_error', wraps=log_tool_error) as logged,
+        ):
+            result = await save_memory_tool(args)
+
+        assert result == [
+            {
+                'type': 'text',
+                'text': (
+                    f'Error saving memory: AOSS data access policy "{self.POLICY}" was '
+                    'deleted between its read and its update; no new policy was created. '
+                    'Retry the call, or recreate the policy with the principals it needs.'
+                ),
+                'is_error': True,
+            }
+        ]
+        logged.assert_called_once()
+        # Neither a policy nor the index is created, and the memory is not indexed.
+        assert operations == ['BatchGetCollection', 'GetAccessPolicy', 'UpdateAccessPolicy']
+        os_client.index.assert_not_called()
+
+    def test_policy_missing_at_first_read_is_created_for_caller(self):
+        """Unchanged: no policy at the first read, so one is created for the caller."""
+        session, aoss, stubber, operations = self._stubbed()
+        stubber.add_client_error(
+            'get_access_policy',
+            service_error_code='ResourceNotFoundException',
+            service_message='Policy not found',
+        )
+        stubber.add_response('create_access_policy', self._policy([self.ROLE_ARN]))
+
+        self._ensure_policy(session, aoss)
+
+        assert operations == ['BatchGetCollection', 'GetAccessPolicy', 'CreateAccessPolicy']
+        stubber.assert_no_pending_responses()
+
+    def test_policy_without_caller_is_updated(self):
+        """Unchanged: the caller is added to the policy read, at its version; no create."""
+        session, aoss, stubber, operations = self._stubbed()
+        stubber.add_response('get_access_policy', self._policy([self.OTHER_ROLE_ARN]))
+        expected_doc = self._policy([self.OTHER_ROLE_ARN, self.ROLE_ARN])
+        stubber.add_response(
+            'update_access_policy',
+            expected_doc,
+            {
+                'type': 'data',
+                'name': self.POLICY,
+                'policyVersion': self.POLICY_VERSION,
+                'policy': json.dumps(expected_doc['accessPolicyDetail']['policy']),
+            },
+        )
+
+        self._ensure_policy(session, aoss)
+
+        assert operations == ['BatchGetCollection', 'GetAccessPolicy', 'UpdateAccessPolicy']
+        stubber.assert_no_pending_responses()
+
+    def test_other_update_error_is_only_warned(self, caplog):
+        """Unchanged: any other update error is a warning; no create, nothing raised."""
+        session, aoss, stubber, operations = self._stubbed()
+        stubber.add_response('get_access_policy', self._policy([self.OTHER_ROLE_ARN]))
+        stubber.add_client_error(
+            'update_access_policy',
+            service_error_code='ConflictException',
+            service_message='Policy version is stale',
+        )
+
+        with caplog.at_level('WARNING', logger='tools.memory_tools'):
+            self._ensure_policy(session, aoss)
+
+        assert operations == ['BatchGetCollection', 'GetAccessPolicy', 'UpdateAccessPolicy']
+        assert [r.getMessage() for r in caplog.records if r.levelname == 'WARNING'] == [
+            'Error checking AOSS data access policy: An error occurred (ConflictException) '
+            'when calling the UpdateAccessPolicy operation: Policy version is stale'
+        ]

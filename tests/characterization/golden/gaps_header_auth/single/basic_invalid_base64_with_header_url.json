@@ -47,24 +47,8 @@
       "message": "No AWS region found, but this may be acceptable for basic auth or no auth"
     },
     {
-      "level": "DEBUG",
-      "message": "Could not read headers from request context: Incorrect padding"
-    },
-    {
-      "level": "INFO",
-      "message": "Initializing single mode OpenSearch client for URL: http://header-cluster.invalid:9200"
-    },
-    {
-      "level": "INFO",
-      "message": "Configuring OpenSearch client with no response size limit"
-    },
-    {
-      "level": "INFO",
-      "message": "[NO AUTH] Attempting connection without authentication"
-    },
-    {
-      "level": "DEBUG",
-      "message": "Closing OpenSearch client"
+      "level": "WARNING",
+      "message": "[HEADER AUTH] Unusable Authorization header: the Basic credentials are not valid base64; failing the call."
     },
     {
       "level": "DEBUG",
@@ -79,24 +63,8 @@
       "message": "No AWS region found, but this may be acceptable for basic auth or no auth"
     },
     {
-      "level": "DEBUG",
-      "message": "Could not read headers from request context: Incorrect padding"
-    },
-    {
-      "level": "INFO",
-      "message": "Initializing single mode OpenSearch client for URL: http://header-cluster.invalid:9200"
-    },
-    {
-      "level": "INFO",
-      "message": "Configuring OpenSearch client with no response size limit"
-    },
-    {
-      "level": "INFO",
-      "message": "[NO AUTH] Attempting connection without authentication"
-    },
-    {
-      "level": "DEBUG",
-      "message": "Closing OpenSearch client"
+      "level": "WARNING",
+      "message": "[HEADER AUTH] Unusable Authorization header: the Basic credentials are not valid base64; failing the call."
     }
   ],
   "events": [
@@ -113,37 +81,22 @@
       "status_code": 200
     },
     {
-      "duration_ms": "<DURATION>",
-      "endpoint": "/",
-      "event_type": "opensearch_request",
-      "http_method": "GET",
-      "level": "INFO",
-      "logger": "opensearch.connection",
-      "message": "OpenSearch request: GET / -> 200 (<DURATION>ms)",
-      "response_size": 438,
-      "status": "success",
-      "status_code": 200
-    },
-    {
-      "duration_ms": "<DURATION>",
-      "endpoint": "/_cat/indices",
-      "event_type": "opensearch_request",
-      "http_method": "GET",
-      "level": "INFO",
-      "logger": "opensearch.connection",
-      "message": "OpenSearch request: GET /_cat/indices -> 200 (<DURATION>ms)",
-      "response_size": 82,
-      "status": "success",
-      "status_code": 200
+      "event_type": "tool_error",
+      "exception_type": "AuthenticationError",
+      "level": "ERROR",
+      "logger": "tools.tool_logging",
+      "message": "Tool error: ListIndexTool - listing indices (AuthenticationError)",
+      "status": "error",
+      "tool_name": "ListIndexTool"
     },
     {
       "client_name": "unknown",
       "duration_ms": "<DURATION>",
       "event_type": "tool_execution",
-      "level": "INFO",
+      "level": "ERROR",
       "logger": "mcp_server_opensearch.tool_executor",
-      "message": "Tool executed: ListIndexTool (<DURATION>ms)",
-      "status": "success",
+      "message": "Tool execution failed: ListIndexTool (<DURATION>ms)",
+      "status": "error",
       "tool_key": "ListIndexTool",
       "tool_name": "ListIndexTool"
     }
@@ -164,50 +117,16 @@
       "method": "GET",
       "params": {},
       "path": "/"
-    },
-    {
-      "auth": {
-        "kind": "none"
-      },
-      "body": null,
-      "body_format": "none",
-      "header_names": [
-        "connection",
-        "content-type",
-        "user-agent"
-      ],
-      "host": "http://header-cluster.invalid:9200",
-      "method": "GET",
-      "params": {},
-      "path": "/"
-    },
-    {
-      "auth": {
-        "kind": "none"
-      },
-      "body": null,
-      "body_format": "none",
-      "header_names": [
-        "connection",
-        "content-type",
-        "user-agent"
-      ],
-      "host": "http://header-cluster.invalid:9200",
-      "method": "GET",
-      "params": {
-        "format": "json"
-      },
-      "path": "/_cat/indices"
     }
   ],
   "result": {
     "content": [
       {
-        "text": "Indices:\n[\"logs-2020.01.01\"]",
+        "text": "Error listing indices: Unusable Authorization header: the Basic credentials are not valid base64.",
         "type": "text"
       }
     ],
-    "isError": false
+    "isError": true
   },
   "setup": {
     "clusters": null,

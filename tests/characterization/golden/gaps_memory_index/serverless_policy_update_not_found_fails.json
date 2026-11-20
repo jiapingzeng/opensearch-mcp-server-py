@@ -55,67 +55,6 @@
         "type": "data"
       },
       "service": "opensearchserverless"
-    },
-    {
-      "auth": {
-        "kind": "sigv4",
-        "region": "eu-west-1",
-        "service": "aoss"
-      },
-      "host": "aoss.eu-west-1.amazonaws.com",
-      "operation": "CreateAccessPolicy",
-      "params": {
-        "description": "Data access policy for MCP agentic memory tools",
-        "name": "mcp-memory-access",
-        "policy": "[{\"Rules\": [{\"Resource\": [\"collection/agent-memories\"], \"Permission\": [\"aoss:CreateCollectionItems\", \"aoss:DescribeCollectionItems\"], \"ResourceType\": \"collection\"}, {\"Resource\": [\"index/agent-memories/agent-memory\"], \"Permission\": [\"aoss:CreateIndex\", \"aoss:ReadDocument\", \"aoss:WriteDocument\", \"aoss:UpdateIndex\", \"aoss:DescribeIndex\", \"aoss:DeleteDocument\"], \"ResourceType\": \"index\"}], \"Principal\": [\"arn:aws:iam::123456789012:role/MemoryWriter\"], \"Description\": \"Auto-created by OpenSearch MCP server for agentic memory index\"}]",
-        "type": "data"
-      },
-      "service": "opensearchserverless"
-    },
-    {
-      "auth": {
-        "kind": "sigv4",
-        "region": "eu-west-1",
-        "service": "aoss"
-      },
-      "host": "aoss.eu-west-1.amazonaws.com",
-      "operation": "CreateIndex",
-      "params": {
-        "id": "k2x9memcoll",
-        "indexName": "agent-memory",
-        "indexSchema": {
-          "mappings": {
-            "properties": {
-              "agent_id": {
-                "type": "keyword"
-              },
-              "created_at": {
-                "type": "date"
-              },
-              "memory_text": {
-                "semantic_enrichment": {
-                  "language_options": "english",
-                  "status": "ENABLED"
-                },
-                "type": "text"
-              },
-              "session_id": {
-                "type": "keyword"
-              },
-              "tags": {
-                "type": "keyword"
-              },
-              "updated_at": {
-                "type": "date"
-              },
-              "user_id": {
-                "type": "keyword"
-              }
-            }
-          }
-        }
-      },
-      "service": "opensearchserverless"
     }
   ],
   "boto3_replies": [
@@ -234,17 +173,16 @@
     {
       "level": "WARNING",
       "logger": "tools.memory_tools",
-      "message": "Creating AOSS data access policy \"mcp-memory-access\" granting arn:aws:iam::123456789012:role/MemoryWriter access to index agent-memory in collection agent-memories. Review this policy in the AWS console if you have other indices in this collection."
+      "message": "AOSS data access policy \"mcp-memory-access\" was deleted between its read and its update; not creating a new one, which would drop the principals it listed."
     },
     {
-      "level": "INFO",
-      "logger": "tools.memory_tools",
-      "message": "Created AOSS data access policy \"mcp-memory-access\" for arn:aws:iam::123456789012:role/MemoryWriter on collection agent-memories"
-    },
-    {
-      "level": "INFO",
-      "logger": "tools.memory_tools",
-      "message": "Created AOSS memory index \"agent-memory\" on collection k2x9memcoll"
+      "event_type": "tool_error",
+      "exception_type": "AccessPolicyDeletedError",
+      "level": "ERROR",
+      "logger": "tools.tool_logging",
+      "message": "Tool error: SaveMemoryTool - saving memory (AccessPolicyDeletedError)",
+      "status": "error",
+      "tool_name": "SaveMemoryTool"
     }
   ],
   "requests": [
@@ -258,32 +196,16 @@
       "method": "HEAD",
       "params": {},
       "path": "/agent-memory"
-    },
-    {
-      "auth": {
-        "kind": "none"
-      },
-      "body": {
-        "created_at": "<TIMESTAMP>",
-        "memory_text": "User prefers vegetarian food",
-        "updated_at": "<TIMESTAMP>",
-        "user_id": "user-123"
-      },
-      "body_format": "json",
-      "host": "http://fake-opensearch.invalid:9200",
-      "method": "POST",
-      "params": {},
-      "path": "/agent-memory/_doc"
     }
   ],
   "result": {
     "content": [
       {
-        "text": "Memory saved (id: mem-7Kx2):\n\"User prefers vegetarian food\"",
+        "text": "Error saving memory: AOSS data access policy \"mcp-memory-access\" was deleted between its read and its update; no new policy was created. Retry the call, or recreate the policy with the principals it needs.",
         "type": "text"
       }
     ],
-    "isError": false,
+    "isError": true,
     "resultType": "complete"
   }
 }

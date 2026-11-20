@@ -90,18 +90,28 @@ def _is_serverless(opensearch_url: str) -> bool:
 def _get_boto3_session(profile_override: Optional[str] = None):
     """Create a boto3 session using the same logic as the rest of the MCP server.
 
+    A profile that was asked for but cannot be loaded fails: falling back to the default
+    credential chain would sign the index setup's AWS calls with other credentials.
+
     Args:
         profile_override: Per-call AWS profile from tool args. Takes precedence over
             the global CLI profile and AWS_PROFILE env var.
+
+    Raises:
+        ProfileNotFound: If the named profile does not exist (its text names it).
+        ProfileSessionError: If the named profile's session fails for another reason.
     """
     import boto3
     from mcp_server_opensearch.global_state import get_profile
+    from opensearch.client import raise_profile_session_error
 
     profile = profile_override or get_profile() or os.getenv('AWS_PROFILE', '').strip()
-    try:
-        return boto3.Session(profile_name=profile) if profile else boto3.Session()
-    except Exception:
+    if not profile:
         return boto3.Session()
+    try:
+        return boto3.Session(profile_name=profile)
+    except Exception as e:
+        raise_profile_session_error(profile, e)
 
 
 def _get_domain_name_from_url(opensearch_url: str) -> Optional[str]:
@@ -201,6 +211,10 @@ def _get_collection_name(aoss_client, collection_id: str) -> str:
     return details[0]['name']
 
 
+class AccessPolicyDeletedError(RuntimeError):
+    """The memory data access policy was deleted between its read and its update."""
+
+
 def _ensure_aoss_data_access_policy(
     session, aoss_client, collection_id: str, region: str, index_name: str
 ) -> None:
@@ -212,6 +226,9 @@ def _ensure_aoss_data_access_policy(
 
     The policy is named ``mcp-memory-access`` and is idempotent — if it
     already exists and covers the current principal, no changes are made.
+
+    Raises ``AccessPolicyDeletedError``, and creates no policy, when the policy is
+    deleted between its read and its update.
     """
     policy_name = MEMORY_DATA_ACCESS_POLICY_NAME
     principal_arn = _get_caller_principal_arn(session)
@@ -238,15 +255,36 @@ def _ensure_aoss_data_access_policy(
             if principal_arn not in rule_set.get('Principal', []):
                 rule_set['Principal'].append(principal_arn)
 
-        aoss_client.update_access_policy(
-            type='data',
-            name=policy_name,
-            policyVersion=policy_version,
-            policy=json.dumps(policy_doc),
-        )
+        try:
+            aoss_client.update_access_policy(
+                type='data',
+                name=policy_name,
+                policyVersion=policy_version,
+                policy=json.dumps(policy_doc),
+            )
+        except Exception as e:
+            if not (
+                isinstance(e, aoss_client.exceptions.ResourceNotFoundException)
+                or 'ResourceNotFoundException' in str(e)
+            ):
+                raise
+            # The policy was deleted after it was read. Creating a new one here would
+            # grant the caller alone and drop the principals read above, so fail instead.
+            logger.warning(
+                f'AOSS data access policy "{policy_name}" was deleted between its read and '
+                'its update; not creating a new one, which would drop the principals it '
+                'listed.'
+            )
+            raise AccessPolicyDeletedError(
+                f'AOSS data access policy "{policy_name}" was deleted between its read and '
+                'its update; no new policy was created. Retry the call, or recreate the '
+                'policy with the principals it needs.'
+            ) from e
         logger.info(f'Updated AOSS data access policy "{policy_name}" to include {principal_arn}')
         return
 
+    except AccessPolicyDeletedError:
+        raise
     except aoss_client.exceptions.ResourceNotFoundException:
         pass  # Policy doesn't exist, create it below
     except Exception as e:

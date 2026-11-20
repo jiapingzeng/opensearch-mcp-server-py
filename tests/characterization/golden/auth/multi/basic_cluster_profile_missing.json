@@ -2,28 +2,18 @@
   "aws_api_calls": [],
   "call": {
     "arguments": {
-      "include_detail": false
+      "include_detail": false,
+      "opensearch_cluster_name": "basic-missing-profile-cluster"
     },
     "name": "ListIndexTool"
   },
   "client_warnings": [
+    "Failed to get region from cluster profile 'no-such-profile': The config profile (no-such-profile) could not be found",
     "Failed to create boto3 session with profile 'no-such-profile': The config profile (no-such-profile) could not be found",
-    "Failed to create boto3 session with profile 'no-such-profile': The config profile (no-such-profile) could not be found",
+    "Failed to get region from cluster profile 'no-such-profile': The config profile (no-such-profile) could not be found",
     "Failed to create boto3 session with profile 'no-such-profile': The config profile (no-such-profile) could not be found"
   ],
   "events": [
-    {
-      "duration_ms": "<DURATION>",
-      "endpoint": "/",
-      "event_type": "opensearch_request",
-      "http_method": "GET",
-      "level": "INFO",
-      "logger": "opensearch.connection",
-      "message": "OpenSearch request: GET / -> 200 (<DURATION>ms)",
-      "response_size": 438,
-      "status": "success",
-      "status_code": 200
-    },
     {
       "duration_ms": "<DURATION>",
       "endpoint": "/",
@@ -53,31 +43,20 @@
     {
       "allow_redirects": true,
       "auth": {
-        "kind": "sigv4",
-        "region": "us-west-2",
-        "service": "es"
+        "kind": "basic",
+        "username": "cluster-user"
       },
       "body": null,
       "body_format": "none",
       "header_names": [
-        "authorization",
         "connection",
         "content-type",
-        "user-agent",
-        "x-amz-content-sha256",
-        "x-amz-date"
+        "user-agent"
       ],
       "host": "http://fake-opensearch.invalid:9200",
       "method": "GET",
       "params": {},
       "path": "/",
-      "sigv4": {
-        "identity": "env",
-        "signed_headers": [
-          "host",
-          "x-amz-date"
-        ]
-      },
       "timeout": 30,
       "tls": {
         "ca_certs": null,
@@ -94,60 +73,15 @@
     {
       "allow_redirects": true,
       "auth": {
-        "kind": "sigv4",
-        "region": "us-west-2",
-        "service": "es"
+        "kind": "basic",
+        "username": "cluster-user"
       },
       "body": null,
       "body_format": "none",
       "header_names": [
-        "authorization",
         "connection",
         "content-type",
-        "user-agent",
-        "x-amz-content-sha256",
-        "x-amz-date"
-      ],
-      "host": "http://fake-opensearch.invalid:9200",
-      "method": "GET",
-      "params": {},
-      "path": "/",
-      "sigv4": {
-        "identity": "env",
-        "signed_headers": [
-          "host",
-          "x-amz-date"
-        ]
-      },
-      "timeout": 30,
-      "tls": {
-        "ca_certs": null,
-        "client_cert": null,
-        "client_key": null,
-        "ssl_assert_fingerprint": null,
-        "ssl_context": null,
-        "ssl_show_warn": "<default>",
-        "use_ssl": false,
-        "verify_certs": true
-      },
-      "user_agent": "opensearch-mcp-server-py/<VERSION>"
-    },
-    {
-      "allow_redirects": true,
-      "auth": {
-        "kind": "sigv4",
-        "region": "us-west-2",
-        "service": "es"
-      },
-      "body": null,
-      "body_format": "none",
-      "header_names": [
-        "authorization",
-        "connection",
-        "content-type",
-        "user-agent",
-        "x-amz-content-sha256",
-        "x-amz-date"
+        "user-agent"
       ],
       "host": "http://fake-opensearch.invalid:9200",
       "method": "GET",
@@ -155,13 +89,6 @@
         "format": "json"
       },
       "path": "/_cat/indices",
-      "sigv4": {
-        "identity": "env",
-        "signed_headers": [
-          "host",
-          "x-amz-date"
-        ]
-      },
       "timeout": 30,
       "tls": {
         "ca_certs": null,
@@ -187,16 +114,20 @@
     "resultType": "complete"
   },
   "setup": {
-    "clusters": null,
+    "clusters": {
+      "basic-missing-profile-cluster": {
+        "opensearch_password": "cluster-password",
+        "opensearch_url": "http://fake-opensearch.invalid:9200",
+        "opensearch_username": "cluster-user",
+        "profile": "no-such-profile"
+      }
+    },
     "env": {
-      "AWS_ACCESS_KEY_ID": "AKIACHARENV000000001",
-      "AWS_CONFIG_FILE": "<TMP>/aws_config",
-      "AWS_REGION": "us-west-2",
-      "AWS_SECRET_ACCESS_KEY": "char-env-secret"
+      "AWS_CONFIG_FILE": "<TMP>/aws_config"
     },
     "headers": null,
-    "mode": "single",
-    "profile": "no-such-profile",
+    "mode": "multi",
+    "profile": null,
     "transport": "in-memory"
   }
 }
