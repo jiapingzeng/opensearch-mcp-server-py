@@ -373,6 +373,8 @@ header: password is empty.`) behave as before. That empty-password check is stil
 with no auth, and in single mode when the URL is given only in the tool arguments (no
 `opensearch-url` header): header credentials are never used for such a URL, so Basic
 credentials `user:` there go ahead with the credentials in the tool arguments, as before.
+Those get their own check: a username in the tool arguments with no password still fails
+with `Incomplete Basic credential in tool arguments: password is empty.`
 
 **Why**: Security fix, fail closed: a caller who sent credentials never gets the server's
 own, which may be broader than the caller's, and a request never goes out with a mix of the
@@ -388,9 +390,10 @@ header, or no `Authorization` header at all. Callers who signed with their own
 `aws-access-key-id` and `aws-secret-access-key` headers (with a region from `aws-region` or
 the server's config) while also sending an `Authorization` header the server cannot use are
 affected too: the header was dropped and the call was signed with their keys, which come
-before any Basic credentials; now the call fails like the rest, until they send a usable
-`Authorization` header or none. No config change is needed, and none of this applies
-without header auth.
+before any Basic credentials; now the call fails like the rest. With a usable Basic
+header or none, the call is signed with their keys again; a usable Bearer header comes
+before their keys, so the call goes out with that token and is no longer signed with
+them. No config change is needed, and none of this applies without header auth.
 
 **Tests and goldens**: Unit tests in `tests/opensearch/test_client.py`
 (`TestUnusableAuthorizationHeaderFailsClosed`: each unusable form fails in single and multi

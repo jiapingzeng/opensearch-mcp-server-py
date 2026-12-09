@@ -32,7 +32,6 @@ import io
 import json
 import math
 import os
-import platform
 import pstats
 import shutil
 import stat
@@ -432,7 +431,6 @@ def benchmark(args, trees: list[Tree], workloads: list[dict], scratch: Path, out
         'run_timeout_s': run_timeout_s(workloads, options),
         'python': sys.version,
         'mcp': importlib.metadata.version('mcp'),
-        'platform': platform.platform(),
         'cpu_count': os.cpu_count(),
         'started': datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds'),
         'loadavg_start': os.getloadavg(),

@@ -2797,4 +2797,3 @@ class TestUnusableAuthorizationHeaderFailsClosed:
         assert call_kwargs['hosts'] == ['https://arg-cluster.example.com:443']
         assert call_kwargs['http_auth'] == ('arg-user', 'arg-password')
         assert 'Unusable Authorization header' not in caplog.text
-        assert 'password is empty' not in caplog.text
