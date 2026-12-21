@@ -109,6 +109,41 @@ def _view_bound_tool(enabled_tools: dict, display_name: str) -> tuple[str, dict]
     return None
 
 
+def _present_tools(enabled_tools: dict, apps: bool) -> tuple[dict, dict]:
+    """Drop present tools that can never be listed; return the tools and the present-tool plans.
+
+    With the flag off every present tool is dropped, so the server behaves as if they did not
+    exist. With it on, a present tool stays only when all its required dependencies survived
+    filtering.
+    """
+    if not any(info.get('ui_present') for info in enabled_tools.values()):
+        return enabled_tools, {}
+    if not apps:
+        return {k: v for k, v in enabled_tools.items() if not v.get('ui_present')}, {}
+    from tools.present_tools import resolve_present_tools
+
+    plans = resolve_present_tools(enabled_tools)
+    kept = {k: v for k, v in enabled_tools.items() if k not in plans or plans[k]['listed']}
+    return kept, plans
+
+
+def _not_available(name: str, info: dict, plan: dict) -> CallToolResult:
+    from mcp_server_opensearch.tool_executor import _build_call_tool_result
+
+    others = ', '.join(plan['names'].get(d, d) for d in info['ui_present']['requires'])
+    return _build_call_tool_result(
+        [
+            TextContent(
+                type='text',
+                text=f'{name} shows an interactive view, which this client cannot display '
+                f'(it does not support the MCP Apps extension {EXTENSION_ID}). Use {others} '
+                'for text results instead.',
+            )
+        ],
+        is_error=True,
+    )
+
+
 def build_handlers(enabled_tools: dict, require_http_request: bool = False) -> dict:
     """Return the on_* keyword arguments for Server(...) that serve the enabled tools.
 
@@ -120,6 +155,11 @@ def build_handlers(enabled_tools: dict, require_http_request: bool = False) -> d
     apps = apps_enabled()
     if apps:
         dashboards_base_url()  # fail at startup on a malformed URL
+    enabled_tools, plans = _present_tools(enabled_tools, apps)
+    for key, plan in plans.items():
+        if not plan['listed']:
+            logger.info(f'{key} is not listed: it needs {", ".join(plan["missing"])}')
+    logging.info(f'Enabled tools: {list(enabled_tools.keys())}')
 
     def active(ctx) -> bool:
         # Hybrid gating: on unless the client is known not to support Apps.
@@ -131,6 +171,8 @@ def build_handlers(enabled_tools: dict, require_http_request: bool = False) -> d
         known = apps_active and client_apps_support(ctx) is True
         tools = []
         for tool_name, tool_info in enabled_tools.items():
+            if tool_info.get('ui_present') and not apps_active:
+                continue
             meta = {'category': tool_info['category']} if tool_info.get('category') else {}
             input_schema = tool_info['input_schema']
             description = tool_info['description']
@@ -155,6 +197,10 @@ def build_handlers(enabled_tools: dict, require_http_request: bool = False) -> d
         from mcp_server_opensearch.tool_executor import _build_call_tool_result, execute_tool
 
         view_tool = _view_bound_tool(enabled_tools, params.name) if active(ctx) else None
+        if not active(ctx):
+            hidden = _view_bound_tool(enabled_tools, params.name)
+            if hidden and hidden[1].get('ui_present'):
+                return _not_available(params.name, hidden[1], plans[hidden[0]])
         token = request_context_var.set(ctx.request)
         try:
             if require_http_request and not isinstance(ctx.request, Request):
@@ -234,13 +280,21 @@ def build_handlers(enabled_tools: dict, require_http_request: bool = False) -> d
 
 def apps_instructions(enabled_tools: dict) -> str | None:
     """Return the instructions paragraph for clients that render views, from the listed tools."""
+    listed, _ = _present_tools(enabled_tools, True)
+    task_lines = [
+        info['ui_present']['instruction'].format(name=info.get('display_name', key))
+        for key, info in listed.items()
+        if info.get('ui_present', {}).get('instruction')
+    ]
     view_tools = [
-        info.get('display_name', key) for key, info in enabled_tools.items() if is_view_bound(info)
+        info.get('display_name', key)
+        for key, info in listed.items()
+        if is_view_bound(info) and not info.get('ui_present')
     ]
     return get_apps_instructions(
-        [],
+        task_lines,
         view_tools,
-        any(takes_presentation_args(info) for info in enabled_tools.values()),
+        any(takes_presentation_args(info) for info in listed.values()),
     )
 
 

@@ -582,7 +582,7 @@ class TestBindings:
         bound = {
             k: (v['ui_resource_uri'], v['ui_kind'])
             for k, v in TOOL_REGISTRY.items()
-            if v.get('ui_resource_uri')
+            if v.get('ui_resource_uri') == RESULTS_VIEW_URI
         }
         assert bound == {
             'SearchIndexTool': (RESULTS_VIEW_URI, 'search_hits'),
