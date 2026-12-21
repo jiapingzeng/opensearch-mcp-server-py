@@ -415,3 +415,31 @@ class TestConditionalSchemaStripping:
         assert 'opensearch_url' not in props
         assert 'aws_region' not in props
         assert 'opensearch_cluster_name' not in props
+
+
+class TestGetAppsInstructions:
+    def test_none_without_any_view_tool(self):
+        from mcp_server_opensearch.server_instructions import get_apps_instructions
+
+        assert get_apps_instructions([], True) is None
+
+    def test_lists_only_what_is_given(self):
+        from mcp_server_opensearch.server_instructions import get_apps_instructions
+
+        assert get_apps_instructions(['A', 'B'], False) == (
+            'This client shows interactive views for some tools. Prefer them when they fit the '
+            'request:\n'
+            '- Results of A and B also render as interactive views.\n'
+            'The user can see the view, so summarize what matters instead of repeating its rows '
+            'or fields.'
+        )
+
+    def test_intent_line_only_when_a_tool_takes_intent(self):
+        from mcp_server_opensearch.server_instructions import get_apps_instructions
+
+        line = 'When a tool takes an intent argument'
+        assert line in get_apps_instructions(['A', 'B', 'C'], True)
+        assert '- Results of A, B and C also render' in get_apps_instructions(
+            ['A', 'B', 'C'], True
+        )
+        assert line not in get_apps_instructions(['A'], False)
