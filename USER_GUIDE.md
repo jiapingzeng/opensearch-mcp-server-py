@@ -12,6 +12,7 @@
 - [Running the Server](#running-the-server)
 - [Tool Filter](#tool-filter)
 - [Tool Customization](#tool-customization)
+- [MCP Apps (experimental)](#mcp-apps-experimental)
 - [Agent Memory](MEMORY.md)
 - [Structured Logging](#structured-logging)
 - [LangChain Integration](#langchain-integration)
@@ -761,6 +762,12 @@ If the port is omitted, this server inserts the usual HTTP(S) default so traffic
 |----------|----------|---------|-------------|
 | `OPENSEARCH_MEMORY_CONTAINER_ID` | No | `''` | Memory container ID for agentic memory tools. When set, `memory_container_id` is pre-filled in all tool calls. Enable the tools via the `agentic_memory` category. See [Agentic Memory Tools](MEMORY.md#agentic-memory-tools) for setup. Config file `agentic_memory.memory_container_id` takes precedence over this variable. |
 
+### MCP Apps Variables
+
+| Variable | Required | Default | Description |
+|----------|----------|---------|-------------|
+| `OPENSEARCH_MCP_APPS_ENABLED` | No | `"false"` | Experimental. When `"true"`, serves interactive views to clients that support the MCP Apps extension. See [MCP Apps (experimental)](#mcp-apps-experimental). |
+
 ### Logging & Monitoring Variables
 
 | Variable | Required | Default | Description |
@@ -967,6 +974,35 @@ Configuration file settings have higher priority than runtime parameters. If bot
 - Only existing tools can be customized; new tools cannot be created
 - Changes take effect immediately when the server starts
 - Invalid tool names or properties will throw an error
+- With MCP Apps enabled, a customized `description` is sent as written: the server does not append its view sentences to it
+
+## MCP Apps (experimental)
+
+[MCP Apps](https://modelcontextprotocol.io/extensions/apps/overview) (`io.modelcontextprotocol/ui`) lets a host render an interactive HTML view next to a tool result. With `OPENSEARCH_MCP_APPS_ENABLED=true`, the server attaches predefined, read-only views to some tools. The model still receives the same text result. The feature is off by default, and view layouts may change while it is experimental.
+
+### Which clients get views
+
+| Client | What it gets |
+|--------|--------------|
+| Advertises the UI extension (`mimeTypes` includes `text/html;profile=mcp-app`) | Views, view metadata, presentation arguments, `structuredContent` and model guidance |
+| Declares capabilities without the UI extension | Exactly the flag-off behaviour: same handshake, tools, instructions and results |
+| Capabilities unknown (stateless streamable HTTP before protocol 2026-07-28) | Views and `structuredContent`, with the tool descriptions unchanged |
+
+On protocol 2026-07-28 the server advertises the extension in `server/discover`. The 2025-11-25 `initialize` result has no field for server extensions, so hosts on that protocol find views through each tool's `_meta.ui`.
+
+### What a view-bound tool sends
+
+- `_meta.ui.resourceUri` names its `ui://opensearch/...` view, which `resources/read` returns as one self-contained HTML document that loads nothing external.
+- `_meta.ui.visibility` is `["model", "app"]` for read-only tools a view calls back (refresh, paging, re-run) and `["model"]` for every other tool. `GenericOpenSearchApiTool` is never callable from a view.
+- `structuredContent` carries the data the view renders: at most 500 rows and 100 columns per table and 1 MiB of UTF-8 JSON in total, with the largest table halved until it fits and flagged as truncated. Integers beyond 2^53 - 1 are sent as decimal strings and listed in `meta.integer_strings`.
+- When a result is an error, has no table shape, or still exceeds 1 MiB, `structuredContent` is a small marker with `omitted` set to `error`, `unsupported_format` or `too_large`.
+- Tools whose view shows them take optional `intent` (why the call runs, up to 2000 characters) and `suggestions` (up to 3 next steps of up to 120 characters, shown as buttons that send a user message). The server rejects them when they contain control, bidi-control or other invisible characters.
+
+Calls a view makes go through the same tool filters, `allow_write` setting, credentials and cluster as the assistant's calls.
+
+### Model guidance
+
+For clients that get views, the server adds a short paragraph to its instructions naming the tools that render views and asking the model to fill `intent` and not repeat what the view shows. For clients known to render views, each view-bound tool's description also gains one sentence about its view. Other clients see unchanged instructions and descriptions.
 
 ## Response Size Limiting
 

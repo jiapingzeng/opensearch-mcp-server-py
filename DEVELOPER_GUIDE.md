@@ -346,6 +346,17 @@ The Search Relevance Workbench added 18 tools with zero infrastructure changes â
 > # SPDX-License-Identifier: Apache-2.0
 > ```
 
+## Adding an MCP Apps View
+
+MCP Apps views (see [MCP Apps](USER_GUIDE.md#mcp-apps-experimental)) are fixed templates in `src/tools/ui/`, filled from `structuredContent`. A view has four pieces:
+
+1. **Script**: `src/tools/ui/<view>.js`, which calls `startView({ name, icon, accepts, render })` and builds its DOM from the shared runtime: `common.js` (host bridge, header, notices, intent and suggestions, refresh, export, model context), `table.js`, `charts.js` and `tree.js`. Set text with `textContent`; never use HTML sinks.
+2. **Resource**: an entry in `UI_RESOURCES` in `src/tools/ui_resources.py`: `ui://opensearch/<view>` mapped to its name, title, description and `scripts` (`common.js` first). Add `VIEW_NOTES` text for the description hint.
+3. **Builder**: a function in `VIEW_BUILDERS` that turns the tool's raw response into the payload. The tool returns that response as `view_data` next to its unchanged `text`; the handler builds and caps the payload and never sends `view_data`.
+4. **Binding**: `ui_resource_uri`, `ui_kind` (the builder key) and, for read-only tools the view calls back, `ui_app_callable: True` on the tool's `TOOL_REGISTRY` entry. Add the kind to `PRESENTATION_KINDS` or `INTENT_ONLY_KINDS` when the view shows `intent` and `suggestions`.
+
+Add Python tests for the builder and the binding, and node tests in `tests/ui/` (run `npm ci --prefix tests/ui`, then `uv run pytest tests/ui`). List the view in `VIEWS` in `tests/ui/helpers.js` with the same scripts as its resource.
+
 
 ## Testing
 

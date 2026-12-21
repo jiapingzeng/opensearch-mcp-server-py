@@ -164,6 +164,39 @@ def has_preconfigured_connection() -> bool:
     return False
 
 
+def _join_names(names: list[str]) -> str:
+    return names[0] if len(names) == 1 else f'{", ".join(names[:-1])} and {names[-1]}'
+
+
+def get_apps_instructions(
+    task_lines: list[str], view_tools: list[str], takes_intent: bool
+) -> str | None:
+    """Return the paragraph added to the instructions for a client that renders MCP Apps views.
+
+    task_lines say when to call each listed task-oriented view tool; view_tools are the display
+    names of the other listed tools whose results render as views. None when both are empty.
+    """
+    lines = [f'- {line}' for line in task_lines]
+    if view_tools:
+        lines.append(f'- Results of {_join_names(view_tools)} also render as interactive views.')
+    if not lines:
+        return None
+    parts = [
+        'This client shows interactive views for some tools. Prefer them when they fit the '
+        'request:\n' + '\n'.join(lines)
+    ]
+    if takes_intent:
+        parts.append(
+            'When a tool takes an intent argument, set it to one sentence on why you are calling '
+            'it; the view shows it to the user.'
+        )
+    parts.append(
+        'The user can see the view, so summarize what matters instead of repeating its rows or '
+        'fields.'
+    )
+    return '\n'.join(parts)
+
+
 def get_server_instructions() -> str | None:
     """Return server instructions based on current configuration.
 
