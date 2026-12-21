@@ -415,7 +415,8 @@ class TestPresentationArgs:
         assert takes_presentation_args(_info()) and takes_suggestions(_info())
         assert not takes_presentation_args({'ui_kind': 'test_rows'})
         monkeypatch.setattr(ui_resources, 'PRESENTATION_KINDS', frozenset())
-        assert not takes_presentation_args(_info()) and not takes_suggestions(_info())
+        monkeypatch.setattr(ui_resources, 'INTENT_ONLY_KINDS', frozenset({'test_rows'}))
+        assert takes_presentation_args(_info()) and not takes_suggestions(_info())
 
 
 class TestToolVisibility:

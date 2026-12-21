@@ -24,6 +24,8 @@ var toolInput = null;
 var currentView = null;
 var refreshedAt = null;
 var callPending = false;
+// Bumped by every render, so a call started before a refresh can drop its now-stale result.
+var renderGeneration = 0;
 var nextId = 1;
 var pending = {};
 
@@ -103,6 +105,16 @@ function iconButton(label, name, onClick, cls) {
   return b;
 }
 function withIcon(node, name) { node.insertBefore(icon(name), node.firstChild); return node; }
+// KPI tile: a label, a value (text or node), an optional sub line and tone ('alert' or 'warn').
+function kpiTile(label, value, sub, tone, cls) {
+  var box = el('div', null, 'kpi' + (tone ? ' ' + tone : '') + (cls ? ' ' + cls : ''));
+  box.appendChild(el('div', label, 'kpi-label'));
+  var v = el('div', null, 'kpi-value');
+  if (value !== null && typeof value === 'object') v.appendChild(value); else v.textContent = value === null || value === undefined ? '\u2014' : String(value);
+  box.appendChild(v);
+  if (sub) box.appendChild(typeof sub === 'string' ? el('div', sub, 'kpi-sub') : sub);
+  return box;
+}
 // A small decorative bar for a 0-1 fraction, beside the number it shows.
 function inlineBar(fraction, tone) {
   var bar = el('span', null, 'inline-bar');
@@ -110,6 +122,19 @@ function inlineBar(fraction, tone) {
   var fill = el('span', null, tone || '');
   fill.style.width = Math.round(Math.max(0, Math.min(1, fraction)) * 100) + '%';
   bar.appendChild(fill);
+  return bar;
+}
+// A bar for a 0-100 percentage. `tone` is '', 'ok', 'warn' or 'high'; `marks` are { at, label }
+// ticks (the disk watermark). The label is the bar's accessible text.
+function usageBar(pct, label, tone, marks) {
+  var bar = el('div', null, 'usage');
+  bar.setAttribute('role', 'img');
+  bar.setAttribute('aria-label', label);
+  bar.title = label;
+  var fill = el('div', null, 'usage-fill' + (tone ? ' ' + tone : ''));
+  fill.style.width = Math.max(0, Math.min(100, Number(pct) || 0)) + '%';
+  bar.appendChild(fill);
+  (marks || []).forEach(function (m) { var t = el('div', null, 'usage-mark'); t.style.left = m.at + '%'; t.title = m.label; bar.appendChild(t); });
   return bar;
 }
 // A disclosure holding less-used actions. Picking one closes it; Escape and outside clicks too.
@@ -253,6 +278,12 @@ function formatNumber(n) {
   if (abs >= 1) return n.toLocaleString('en-US', { maximumFractionDigits: 3 });
   if (abs < 1e-6) return Number(n.toPrecision(3)).toExponential();
   return n.toLocaleString('en-US', { maximumSignificantDigits: 3 });
+}
+function formatPercent(n) {
+  if (typeof n !== 'number' || !isFinite(n)) return cellText(n);
+  if (n === 0) return '0%';
+  if (Math.abs(n) < 0.05) return n < 0 ? '>-0.1%' : '<0.1%';
+  return n.toLocaleString('en-US', { maximumFractionDigits: 1 }) + '%';
 }
 // "1 row", "2 rows", "1,500 rows"; `many` for irregular plurals.
 function plural(n, one, many) {
@@ -478,6 +509,21 @@ function refreshButton(data) {
   return b;
 }
 
+// Calls to another read-only tool, such as one section of a task-oriented view.
+// Resolves to { result } on success or { error } with readable text; never rejects.
+function callTool(name, args) {
+  return request('tools/call', { name: name, arguments: args }, CALL_TIMEOUT_MS).then(function (result) {
+    if (!result || result.isError) return { error: resultText(result) || 'The tool returned an error.', result: result };
+    return { result: result };
+  }, function (err) {
+    return { error: 'The host could not call ' + name + ' (' + ((err && err.message) || 'unknown error') + ').' };
+  });
+}
+// Returns a check that stays true until the view next renders.
+function sameRender() {
+  var g = renderGeneration;
+  return function () { return g === renderGeneration; };
+}
 // View header: icon, title with status badges, a meta line (tool, cluster, stats, refresh time,
 // call status) and compact actions. opts: { icon, badges: [nodes], after: node under the meta line }.
 function header(data, title, stats, actions, opts) {
@@ -676,6 +722,7 @@ function contextControls(data, getColumns, getRows) {
 }
 
 function show(result) {
+  renderGeneration++;
   app.textContent = '';
   app.classList.remove('stale');
   var data = result && result.structuredContent;

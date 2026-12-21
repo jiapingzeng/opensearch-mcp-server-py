@@ -5,6 +5,7 @@ import json
 from .agentic_memory.actions import AGENTIC_MEMORY_TOOLS_REGISTRY
 from .generic_api_tool import GenericOpenSearchApiArgs, generic_opensearch_api_tool
 from .memory_tools import MEMORY_TOOLS_REGISTRY
+from .present_tools import ClusterOverviewArgs, cluster_overview_tool
 from .skills_tools import SKILLS_TOOLS_REGISTRY
 from .tool_annotations import read_only_annotations, write_annotations
 from .tool_logging import log_tool_error
@@ -46,7 +47,7 @@ from .tool_params import (
     SearchSearchConfigurationsArgs,
     baseToolArgs,
 )
-from .ui_resources import RESULTS_VIEW_URI
+from .ui_resources import CLUSTER_OVERVIEW_VIEW_URI, RESULTS_VIEW_URI
 from .utils import format_json, is_tool_compatible
 from mcp_server_opensearch.clusters_information import cluster_registry
 from opensearch.helper import (
@@ -1394,5 +1395,32 @@ TOOL_REGISTRY = {
         'http_methods': 'GET',
         'annotations': read_only_annotations('List Clusters'),
         'multi_only': True,
+    },
+    # Task-oriented MCP Apps tool. The handlers list it only when Apps apply and every required
+    # dependency (registry key) is enabled; optional ones turn sections on.
+    'ClusterOverviewTool': {
+        'display_name': 'ClusterOverviewTool',
+        'ui_resource_uri': CLUSTER_OVERVIEW_VIEW_URI,
+        'ui_kind': 'cluster_overview',
+        'ui_app_callable': True,
+        'ui_present': {
+            'requires': ['ClusterHealthTool', 'ListIndexTool', 'GetShardsTool'],
+            'optional': {'nodes': 'CatNodesTool', 'allocation': 'GetAllocationTool'},
+            'instruction': 'When the user asks how the cluster is doing (health, status, '
+            'unassigned shards, disk), call {name}.',
+        },
+        'description': 'Shows the user an interactive cluster overview: health, nodes, indices '
+        '(by health, largest first), shards with unassigned reasons and allocation explanations, '
+        'and disk use per node, each refreshable in the view. Use it first when the user asks '
+        'how the cluster is doing, for example "how is my cluster", "is the cluster healthy", '
+        '"why is my cluster yellow", unassigned shards or disk use. Returns a short text '
+        'summary. Use the individual tools only when you need raw data for further analysis, '
+        'or when the user asks for a specific one.',
+        'input_schema': ClusterOverviewArgs.model_json_schema(),
+        'function': cluster_overview_tool,
+        'args_model': ClusterOverviewArgs,
+        'min_version': '1.0.0',
+        'http_methods': 'GET',
+        'annotations': read_only_annotations('Cluster Overview'),
     },
 }

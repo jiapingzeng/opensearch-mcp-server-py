@@ -65,6 +65,8 @@ _KNOWN_SERVERLESS_INCOMPATIBLE = frozenset(
         'GetLongRunningTasksTool',
         'GetIndexStatsTool',
         'GetQueryInsightsTool',
+        # MCP Apps present tool: its view needs cluster and shard APIs
+        'ClusterOverviewTool',
         # Search Relevance Workbench (_plugins/_search_relevance)
         'CreateSearchConfigurationTool',
         'GetSearchConfigurationTool',
