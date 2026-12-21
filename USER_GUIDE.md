@@ -767,6 +767,7 @@ If the port is omitted, this server inserts the usual HTTP(S) default so traffic
 | Variable | Required | Default | Description |
 |----------|----------|---------|-------------|
 | `OPENSEARCH_MCP_APPS_ENABLED` | No | `"false"` | Experimental. When `"true"`, serves interactive views to clients that support the MCP Apps extension. See [MCP Apps (experimental)](#mcp-apps-experimental). |
+| `OPENSEARCH_DASHBOARDS_URL` | No | `''` | With MCP Apps enabled in single mode, the results view shows a "View in OpenSearch Dashboards" button that opens the PPL query, or the searched index, in Discover. Must be an `http(s)` URL with no credentials, query or fragment; the server fails to start otherwise. |
 
 ### Logging & Monitoring Variables
 
@@ -999,6 +1000,16 @@ On protocol 2026-07-28 the server advertises the extension in `server/discover`.
 - Tools whose view shows them take optional `intent` (why the call runs, up to 2000 characters) and `suggestions` (up to 3 next steps of up to 120 characters, shown as buttons that send a user message). The server rejects them when they contain control, bidi-control or other invisible characters.
 
 Calls a view makes go through the same tool filters, `allow_write` setting, credentials and cluster as the assistant's calls.
+
+### Views
+
+| View | Tools | What it shows |
+|------|-------|---------------|
+| `ui://opensearch/results` | `SearchIndexTool`, `PPLQueryTool` | Hits or rows as a table with total, took time and shards, and search aggregations as tables |
+
+The results view lets the user sort, pick columns, expand a row to JSON, filter with value chips, see column stats (missing, distinct, top values), page through search hits, and copy or download the rows. PPL `stats` results show as a bar chart, and results over time as a line or area chart split by one category into up to 8 series. Refresh and paging call the same tool again with the same arguments.
+
+The PPL editor in the results view lets the user edit the query and run it through `PPLQueryTool`. It can run any PPL query, with the same credentials, cluster, tool filters and `allow_write` setting as the assistant's calls; the assistant sees only its own calls. With `OPENSEARCH_DASHBOARDS_URL` set, in single mode, "View in OpenSearch Dashboards" opens the PPL query in Discover; for `SearchIndexTool` it opens the index without the query DSL, which Discover cannot take.
 
 ### Model guidance
 

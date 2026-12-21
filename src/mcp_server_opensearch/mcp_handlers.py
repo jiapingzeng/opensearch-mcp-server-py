@@ -29,6 +29,7 @@ from tools.ui_resources import (
     UI_RESOURCES,
     apps_enabled,
     bound_resource_uris,
+    dashboards_base_url,
     finalize_view_payload,
     is_app_callable,
     is_view_bound,
@@ -117,6 +118,8 @@ def build_handlers(enabled_tools: dict, require_http_request: bool = False) -> d
     structuredContent and UI resources to clients that are not known to lack Apps support.
     """
     apps = apps_enabled()
+    if apps:
+        dashboards_base_url()  # fail at startup on a malformed URL
 
     def active(ctx) -> bool:
         # Hybrid gating: on unless the client is known not to support Apps.

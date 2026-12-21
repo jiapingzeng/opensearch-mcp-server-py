@@ -447,11 +447,6 @@ class TestToolVisibility:
             'visibility': ['model']
         }
 
-    def test_registry_binds_no_views_yet(self):
-        from tools.tools import TOOL_REGISTRY
-
-        assert not any(v.get('ui_resource_uri') for v in TOOL_REGISTRY.values())
-
 
 class TestDescriptions:
     def test_note_only_for_known_clients(self, rows_view):

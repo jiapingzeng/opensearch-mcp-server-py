@@ -12,11 +12,14 @@ import unicodedata
 from functools import lru_cache
 from importlib import resources
 from typing import Any
+from urllib.parse import quote, urlsplit, urlunsplit
 
 
 logger = logging.getLogger(__name__)
 
 APPS_ENABLED_ENV = 'OPENSEARCH_MCP_APPS_ENABLED'
+DASHBOARDS_URL_ENV = 'OPENSEARCH_DASHBOARDS_URL'
+RESULTS_VIEW_URI = 'ui://opensearch/results'
 STRUCTURED_CONTENT_VERSION = 1
 STRUCTURED_CONTENT_MAX_BYTES = 1024 * 1024
 STRUCTURED_CONTENT_MAX_ROWS = 500
@@ -30,7 +33,7 @@ OMITTED_ERROR = 'error'
 ALWAYS_MODEL_ONLY_TOOLS = frozenset({'GenericOpenSearchApiTool'})
 
 # Kinds whose tools take the intent and suggestions presentation arguments.
-PRESENTATION_KINDS: frozenset[str] = frozenset()
+PRESENTATION_KINDS: frozenset[str] = frozenset({'search_hits', 'ppl_rows'})
 # Kinds whose tools take intent only.
 INTENT_ONLY_KINDS: frozenset[str] = frozenset()
 INTENT_MAX_CHARS = 2000
@@ -52,12 +55,25 @@ PRESENTATION_PROPERTIES: dict[str, Any] = {
     },
 }
 
+_SHARED_SCRIPTS = ['common.js']
+_TABLE_SCRIPTS = ['table.js']
 # View URI -> name, title, description, scripts and clipboard. Static per build: hosts may
 # prefetch and cache these, so no per-request data.
-UI_RESOURCES: dict[str, dict[str, Any]] = {}
+UI_RESOURCES: dict[str, dict[str, Any]] = {
+    RESULTS_VIEW_URI: {
+        'name': 'opensearch-results',
+        'title': 'OpenSearch results',
+        'description': 'Table, charts and JSON view for OpenSearch search hits and PPL rows.',
+        'scripts': _SHARED_SCRIPTS + _TABLE_SCRIPTS + ['charts.js', 'results.js'],
+        'clipboard': True,
+    },
+}
 
 # View URI -> sentence appended to a bound tool's description for a client known to render views.
-VIEW_NOTES: dict[str, str] = {}
+VIEW_NOTES: dict[str, str] = {
+    RESULTS_VIEW_URI: 'The user also sees the results in an interactive view with a table, '
+    'chart and paging.',
+}
 
 
 def _append_sentence(description: str, sentence: str) -> str:
@@ -90,6 +106,49 @@ def resource_meta(uri: str) -> dict:
 def apps_enabled() -> bool:
     """Return True when OPENSEARCH_MCP_APPS_ENABLED is set to true."""
     return os.getenv(APPS_ENABLED_ENV, '').strip().lower() == 'true'
+
+
+# A DNS name or IPv4 address (underscores allowed for container names), or a bracketed IPv6.
+_HOST_RE = re.compile(
+    r'^(?:[A-Za-z0-9_](?:[A-Za-z0-9_-]*[A-Za-z0-9_])?(?:\.|$))+$|^\[[0-9A-Fa-f:.]+\]$'
+)
+# RFC 3986 path characters, without the quote that would end an attribute or rison string.
+_PATH_RE = re.compile(r'^[A-Za-z0-9\-._~!$&()*+,=:@/%]*$')
+
+
+def _url_error(raw: str) -> ValueError:
+    return ValueError(
+        f'{DASHBOARDS_URL_ENV} must be an http(s) URL with a valid host and port and no '
+        f'credentials, query, fragment or spaces, such as https://dashboards.example.com; '
+        f'got {raw!r}.'
+    )
+
+
+def dashboards_base_url() -> str | None:
+    """Return OPENSEARCH_DASHBOARDS_URL without a trailing slash, or None when unset."""
+    raw = os.getenv(DASHBOARDS_URL_ENV, '').strip()
+    if not raw:
+        return None
+    parsed = urlsplit(raw)
+    host = parsed.netloc.rsplit(':', 1)[0] if not parsed.netloc.endswith(']') else parsed.netloc
+    try:
+        port = parsed.port
+    except ValueError:
+        raise _url_error(raw) from None
+    if (
+        parsed.scheme not in ('http', 'https')
+        or not parsed.hostname
+        or '@' in parsed.netloc
+        or '?' in raw
+        or '#' in raw
+        or any(ch.isspace() or ord(ch) < 0x20 for ch in raw)
+        or not _HOST_RE.match(host)
+        or (':' in parsed.netloc.rsplit(']', 1)[-1] and port is None)
+        or port == 0
+        or not _PATH_RE.match(parsed.path)
+    ):
+        raise _url_error(raw)
+    return urlunsplit((parsed.scheme, parsed.netloc, parsed.path.rstrip('/'), '', ''))
 
 
 @lru_cache(maxsize=None)
@@ -338,6 +397,36 @@ def split_presentation_args(
     return args, presentation
 
 
+def _rison_string(value: str) -> str:
+    return "'" + value.replace('!', '!!').replace("'", "!'") + "'"
+
+
+def discover_ppl_url(ppl_query: str) -> str | None:
+    """Build an OpenSearch Dashboards Discover link that opens the PPL query on its source index."""
+    base = dashboards_base_url()
+    if not base:
+        return None
+    from mcp_server_opensearch.global_state import get_mode
+
+    # One Dashboards URL cannot address every cluster in multi mode.
+    if get_mode() != 'single':
+        return None
+    match = re.search(r'\bsource\s*=\s*([^\s|]+)', ppl_query or '', re.IGNORECASE)
+    if not match:
+        return None
+    index = match.group(1).replace('`', '')
+    if not index:
+        return None
+    dataset = f'(id:{_rison_string("::" + index)},title:{_rison_string(index)},type:INDEXES)'
+    state = (
+        f'(filters:!(),query:(dataset:{dataset},language:PPL,query:{_rison_string(ppl_query)}))'
+    )
+    encoded = quote(state, safe="!'(),:*-._~")
+    parts = urlsplit(base)
+    path = parts.path + '/app/data-explorer/discover'
+    return urlunsplit((parts.scheme, parts.netloc, path, '', f'?_q={encoded}'))
+
+
 def _structured(kind: str, cluster: str, columns: list, rows: list, meta: dict) -> dict:
     return {
         'kind': kind,
@@ -392,8 +481,340 @@ def _exact_rows(columns: list, rows: list) -> tuple[list, list[str]]:
     return out, paths
 
 
+def _with_exact_integers(table: dict) -> dict:
+    rows, paths = _exact_rows(table['columns'], table['rows'])
+    table['rows'] = rows
+    if paths:
+        table['integer_strings'] = paths
+    return table
+
+
+# Bucket fields that are not columns of their own (key is placed first).
+_BUCKET_KEYS = ('key', 'key_as_string')
+_AGG_NESTING = ('aggs', 'aggregations')
+
+
+def _sub_column(out: dict, prefix: str, name: str, suffixes: list[str] | None) -> str:
+    """Column base for sub-aggregation `name`, with an agg: prefix when needed.
+
+    The prefix keeps names that look like response metadata (meta, *_as_string) and names
+    that would overwrite an existing column. `suffixes` are the metric's column suffixes;
+    None for a single-bucket aggregation, whose columns start with the base and a dot.
+    """
+    base = prefix + name
+    if suffixes is None:
+        taken = any(c.startswith(base + '.') for c in out)
+    else:
+        taken = any(base + s in out for s in suffixes)
+    if name == 'meta' or name.endswith('_as_string') or taken:
+        return f'{prefix}agg:{name}'
+    return base
+
+
+def _agg_types(query_dsl: Any) -> dict[tuple, str]:
+    """Map each aggregation path in the request body to its type, such as ('a', 'b') -> 'terms'."""
+    if isinstance(query_dsl, str):
+        try:
+            query_dsl = json.loads(query_dsl)
+        except ValueError:
+            return {}
+    types: dict[tuple, str] = {}
+
+    def walk(aggs: Any, prefix: tuple) -> None:
+        if not isinstance(aggs, dict):
+            return
+        for name, spec in aggs.items():
+            if not isinstance(spec, dict):
+                continue
+            kinds = [k for k in spec if k not in _AGG_NESTING and k != 'meta']
+            types[prefix + (name,)] = kinds[0] if kinds else 'unknown'
+            for key in _AGG_NESTING:
+                walk(spec.get(key), prefix + (name,))
+
+    if isinstance(query_dsl, dict):
+        for key in _AGG_NESTING:
+            walk(query_dsl.get(key), ())
+    return types
+
+
+def _hit_rows(hits: list) -> tuple[list, list]:
+    columns = ['_index', '_id', '_score']
+    for hit in hits:
+        for key in (hit.get('_source') or {}) if isinstance(hit, dict) else ():
+            if key not in columns:
+                columns.append(key)
+    rows = []
+    for hit in hits:
+        if not isinstance(hit, dict):
+            continue
+        source = hit.get('_source') or {}
+        rows.append(
+            [hit.get(c) if c in ('_index', '_id', '_score') else source.get(c) for c in columns]
+        )
+    return columns, rows
+
+
+def _metric_cells(agg: dict, depth: int = 0) -> tuple[dict, bool]:
+    """Flatten a metric result to {suffix: scalar}; suffix '' is the single value.
+
+    Returns the cells and whether anything (a list field) was left out.
+    """
+    if 'value' in agg and not isinstance(agg['value'], (dict, list)):
+        single = {'': agg.get('value_as_string', agg['value'])}
+        if isinstance(agg.get('keys'), list):  # max_bucket, min_bucket
+            single['.keys'] = agg['keys']
+        return single, False
+    cells: dict[str, Any] = {}
+    partial = False
+    for k, v in agg.items():
+        if k == 'meta' or k.endswith('_as_string'):
+            continue
+        if k == 'values' and isinstance(v, dict):  # percentiles, percentile_ranks
+            cells.update({f'[{p}]': x for p, x in v.items() if not p.endswith('_as_string')})
+        elif k == 'values' and isinstance(v, list):  # keyed: false
+            for item in v:
+                if isinstance(item, dict) and 'key' in item:
+                    cells[f'[{item["key"]}]'] = item.get('value')
+                else:
+                    partial = True
+        elif isinstance(v, dict) and depth < 3:  # geo_bounds, extended_stats bounds
+            sub, sub_partial = _metric_cells(v, depth + 1)
+            cells.update({f'.{k}{s}': x for s, x in sub.items()})
+            partial = partial or sub_partial
+        elif isinstance(v, (dict, list)):
+            partial = True
+        else:
+            cells[f'.{k}'] = v
+    return cells, partial
+
+
+class _AggTables:
+    """Turns an aggregations response into view tables and notes for what it cannot show."""
+
+    def __init__(self, types: dict[tuple, str]):
+        self.types = types
+        self.tables: list[dict] = []
+        self.notes: list[str] = []
+        self.order: dict[tuple, int] = {}
+
+    def note(self, path: tuple, partly: bool = False) -> None:
+        label = ' > '.join(path)
+        kind = self.types.get(path, 'unknown')
+        shown = 'only partly' if partly else 'not'
+        text = f'aggregation {label} ({kind}) is {shown} shown; see the text result'
+        if text not in self.notes:
+            self.notes.append(text)
+
+    def table(self, path: tuple, columns: list, rows: list[dict]) -> None:
+        # Child tables from many parent buckets share one table per aggregation path.
+        if path not in self.order:
+            self.order[path] = len(self.tables)
+            self.tables.append({'name': ' > '.join(path), 'columns': [], 'rows': []})
+        t = self.tables[self.order[path]]
+        for c in columns:
+            if c not in t['columns']:
+                t['columns'].append(c)
+        t['rows'].extend(rows)
+
+    def cells(self, path: tuple, obj: dict, prefix: str, out: dict, children: list) -> None:
+        """Columns of one bucket (or single-bucket aggregation) and its sub-aggregations."""
+        for k, v in obj.items():
+            sub_path = path + (k,)
+            if k in _BUCKET_KEYS:
+                continue
+            if k == 'meta' and sub_path not in self.types:  # the aggregation's own metadata
+                continue
+            if k.endswith('_as_string') and not isinstance(v, dict):  # formatted copy
+                continue
+            if not isinstance(v, (dict, list)):
+                out[prefix + k] = v
+            elif isinstance(v, list):
+                self.note(path, partly=True)
+            elif 'buckets' in v:
+                children.append((sub_path, v))
+            elif isinstance(v.get('hits'), dict) and isinstance(v['hits'].get('hits'), list):
+                out[_sub_column(out, prefix, k, [''])] = [
+                    h.get('_source') for h in v['hits']['hits'] if isinstance(h, dict)
+                ]
+            elif 'doc_count' in v:
+                self.cells(sub_path, v, f'{_sub_column(out, prefix, k, None)}.', out, children)
+            else:
+                metric, partial = _metric_cells(v)
+                if not metric:
+                    self.note(sub_path)
+                elif partial:
+                    self.note(sub_path, partly=True)
+                base = _sub_column(out, prefix, k, list(metric))
+                out.update({f'{base}{s}': x for s, x in metric.items()})
+
+    def buckets(self, path: tuple, buckets: list, parent: dict) -> None:
+        rows: list[dict] = []
+        columns = list(parent)
+        children: list = []
+        for bucket in buckets:
+            if not isinstance(bucket, dict):
+                continue
+            row = dict(parent)
+            key = bucket.get('key_as_string', bucket.get('key'))
+            if isinstance(key, dict):  # composite: one column per source
+                for part, value in key.items():
+                    row[part if part not in row else f'key.{part}'] = value
+            else:
+                row['key'] = key
+            own: list = []
+            self.cells(path, bucket, '', row, own)
+            for sub_path, sub in own:
+                sub_parent = dict(parent)
+                if isinstance(key, dict):
+                    sub_parent.update({f'{path[-1]}.{p}': v for p, v in key.items()})
+                else:
+                    name = path[-1] if path[-1] not in sub_parent else ' > '.join(path)
+                    sub_parent[name] = key
+                children.append((sub_path, sub, sub_parent))
+            for c in row:
+                if c not in columns:
+                    columns.append(c)
+            rows.append(row)
+        self.table(path, columns, rows)
+        for sub_path, sub, sub_parent in children:
+            self.agg(sub_path, sub, sub_parent)
+
+    def agg(self, path: tuple, agg: Any, parent: dict) -> None:
+        if not isinstance(agg, dict):
+            self.note(path)
+            return
+        buckets = agg.get('buckets')
+        if isinstance(buckets, dict):  # keyed filters and ranges
+            buckets = [{'key': k, **v} for k, v in buckets.items() if isinstance(v, dict)]
+        if isinstance(buckets, list):
+            self.buckets(path, buckets, parent)
+            return
+        hits = agg.get('hits')
+        if isinstance(hits, dict) and isinstance(hits.get('hits'), list):  # top_hits
+            columns, rows = _hit_rows(hits['hits'])
+            self.table(
+                path, list(parent) + columns, [{**parent, **dict(zip(columns, r))} for r in rows]
+            )
+            return
+        if 'doc_count' in agg:  # single bucket: filter, nested, global, missing, ...
+            row = dict(parent)
+            children: list = []
+            self.cells(path, agg, '', row, children)
+            self.table(path, list(row), [row])
+            for sub_path, sub in children:
+                self.agg(sub_path, sub, dict(parent))
+            return
+        metric, partial = _metric_cells(agg)
+        if not metric:
+            self.note(path)
+            return
+        if partial:
+            self.note(path, partly=True)
+        if not parent and all(s.startswith('[') for s in metric):  # percentiles: a row each
+            rows = [{'key': s[1:-1], 'value': v} for s, v in metric.items()]
+            self.table(path, ['key', 'value'], rows)
+            return
+        row = dict(parent)
+        row.update({(s.lstrip('.') or 'value'): v for s, v in metric.items()})
+        self.table(path, list(row), [row])
+
+    def result(self) -> tuple[list[dict], list[str]]:
+        tables = []
+        for t in self.tables:
+            rows = [[r.get(c) for c in t['columns']] for r in t['rows']]
+            tables.append(_with_exact_integers({**t, 'rows': rows}))
+        return tables, self.notes
+
+
+def _agg_tables(aggregations: dict, query_dsl: Any = None) -> tuple[list[dict], list[str]]:
+    """Return one table per aggregation path and notes for aggregations left out.
+
+    Sub-bucket tables carry their parent bucket keys as leading columns.
+    """
+    builder = _AggTables(_agg_types(query_dsl))
+    for name, agg in (aggregations or {}).items():
+        builder.agg((name,), agg, {})
+    return builder.result()
+
+
+def _query_from(query_dsl: Any) -> int:
+    if isinstance(query_dsl, str):
+        try:
+            query_dsl = json.loads(query_dsl)
+        except ValueError:
+            return 0
+    value = query_dsl.get('from') if isinstance(query_dsl, dict) else None
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
+
+
+def search_hits_payload(
+    response: Any, cluster: str, index: str, query_dsl: Any = None
+) -> dict | None:
+    """Normalize an OpenSearch search response into the search_hits view shape."""
+    if not isinstance(response, dict) or not isinstance(response.get('hits'), dict):
+        return None
+    hits = response['hits'].get('hits') or []
+    columns, rows = _hit_rows(hits)
+    rows, exact = _exact_rows(columns, rows)
+    total = response['hits'].get('total')
+    meta = {
+        'index': index,
+        'total': total.get('value') if isinstance(total, dict) else total,
+        'total_relation': total.get('relation') if isinstance(total, dict) else None,
+        'took': response.get('took'),
+        'timed_out': response.get('timed_out'),
+        '_shards': response.get('_shards'),
+        'from': _query_from(query_dsl),
+    }
+    if exact:
+        meta['integer_strings'] = exact
+    if response.get('aggregations'):
+        tables, notes = _agg_tables(response['aggregations'], query_dsl)
+        if tables:
+            meta['aggregations'] = tables
+        if notes:
+            meta['aggregation_notes'] = notes
+    # Discover cannot take query DSL, so the link opens the index without the query.
+    link = discover_ppl_url(f'source = {index}')
+    if link:
+        meta['dashboards_url'] = link
+    return _structured('search_hits', cluster, columns, rows, meta)
+
+
+def ppl_rows_payload(response: Any, cluster: str, query: str) -> dict | None:
+    """Normalize a PPL jdbc response into the ppl_rows view shape."""
+    if not isinstance(response, dict) or 'datarows' not in response:
+        return None
+    schema = response.get('schema') or []
+    columns = [c.get('name') for c in schema]
+    rows, exact = _exact_rows(columns, response.get('datarows') or [])
+    meta = {
+        'query': query,
+        'total': response.get('total'),
+        'size': response.get('size'),
+        'column_types': [c.get('type') for c in schema],
+    }
+    if exact:
+        meta['integer_strings'] = exact
+    link = discover_ppl_url(query)
+    if link:
+        meta['dashboards_url'] = link
+    return _structured('ppl_rows', cluster, columns, rows, meta)
+
+
+def _cluster(args: Any) -> str:
+    return getattr(args, 'opensearch_cluster_name', '') or ''
+
+
 # Builder kind -> builder(raw tool response, parsed tool args) returning a payload or None.
-VIEW_BUILDERS: dict[str, Any] = {}
+VIEW_BUILDERS: dict[str, Any] = {
+    'search_hits': lambda raw, args: search_hits_payload(
+        raw, _cluster(args), getattr(args, 'index', ''), getattr(args, 'query_dsl', None)
+    ),
+    'ppl_rows': lambda raw, args: ppl_rows_payload(
+        raw, _cluster(args), getattr(args, 'query', '')
+    ),
+}
 
 
 def _serialized_size(payload: Any) -> int:

@@ -420,6 +420,19 @@ ul.tree li { margin: 0; }
 .node .details { font-family: var(--os-mono); font-size: var(--os-fs-xs); }
 mark { background: var(--os-mark); color: inherit; border-radius: 2px; padding: 0 1px; }
 
+/* ---- Results view: query, paging and the PPL editor */
+.query { margin: 0; padding: 8px 12px; font-family: var(--os-mono); font-size: var(--os-fs-sm); white-space: pre-wrap; overflow-wrap: anywhere;
+  border-radius: var(--os-r-md); background: var(--os-bg-subtle); border: var(--os-bw) solid var(--os-border-subtle); color: var(--os-fg); }
+.query .kw { color: var(--os-code-keyword); }
+.query .pipe { color: var(--os-fg-subtle); }
+.paging { display: inline-flex; align-items: center; gap: 6px; }
+.page-label { font-size: var(--os-fs-sm); font-variant-numeric: tabular-nums; padding: 0 4px; }
+.paging-bar { justify-content: flex-end; }
+.ppl-editor { display: flex; flex-direction: column; }
+.ppl-editor[open] > summary { margin-bottom: 8px; }
+.ppl-editor .toolbar { margin-top: 8px; }
+.ppl-editor .toolbar .muted { font-size: var(--os-fs-xs); }
+
 @media (max-width: 480px) {
   #app { padding: var(--os-sp-2); gap: var(--os-sp-2); }
   header { flex-wrap: wrap; }

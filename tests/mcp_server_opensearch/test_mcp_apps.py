@@ -747,3 +747,71 @@ class TestTransports:
         caps = built['server'].get_capabilities()
         assert (caps.extensions == {EXTENSION_ID: {}}) is enabled
         assert (caps.resources is not None) is enabled
+
+
+def _search_tool(view_data):
+    function = AsyncMock(return_value=[{'type': 'text', 'text': 'hits', 'view_data': view_data}])
+    info = _tool(function, ui_app_callable=True)
+    info.update(ui_resource_uri='ui://opensearch/results', ui_kind='search_hits')
+    info['display_name'] = 'SearchIndexTool'
+    return {'SearchIndexTool': info}
+
+
+class TestResultsView:
+    SEARCH = {
+        'took': 1,
+        'hits': {
+            'total': {'value': 1, 'relation': 'eq'},
+            'hits': [{'_index': 'logs', '_id': '1', '_score': 1.0, '_source': {'a': 1}}],
+        },
+    }
+
+    @pytest.mark.asyncio
+    async def test_search_payload_through_the_handler(self, apps_on):
+        tools = _search_tool(self.SEARCH)
+        async with Client(_server(tools), extensions=UI_CLIENT) as client:
+            listed = (await client.list_tools()).tools
+            result = await client.call_tool('SearchIndexTool', {'index': 'logs', 'intent': 'why'})
+        assert listed[0].meta['ui'] == {
+            'resourceUri': 'ui://opensearch/results',
+            'visibility': ['model', 'app'],
+        }
+        assert listed[0].description == (
+            'd. The user also sees the results in an interactive view with a table, chart and '
+            'paging.'
+        )
+        sc = result.structured_content
+        assert sc['kind'] == 'search_hits' and sc['rows'] == [['logs', '1', 1.0, 1]]
+        assert sc['meta']['index'] == 'logs' and sc['intent'] == 'why'
+
+    @pytest.mark.asyncio
+    async def test_aggregation_dominated_result_is_halved(self, apps_on):
+        aggs = {'big': {'buckets': [{'key': 'k' * STRUCTURED_CONTENT_MAX_BYTES, 'doc_count': 1}]}}
+        big = {'hits': {'hits': [{'_source': {'a': 1}}]}, 'aggregations': aggs}
+        async with Client(_server(_search_tool(big)), extensions=UI_CLIENT) as client:
+            result = await client.call_tool('SearchIndexTool', {'intent': 'n'})
+        sc = result.structured_content
+        assert 'omitted' not in sc and sc['rows'] == [[None, None, None, 1]]
+        table = sc['meta']['aggregations'][0]
+        assert table['rows'] == [] and table['truncated'] is True and table['row_count'] == 1
+        assert 'truncated' not in sc['meta']
+
+    def test_malformed_dashboards_url_fails_at_startup(self, apps_on, monkeypatch):
+        monkeypatch.setenv('OPENSEARCH_DASHBOARDS_URL', 'dashboards.local')
+        with pytest.raises(ValueError, match='OPENSEARCH_DASHBOARDS_URL'):
+            build_handlers(_registry())
+
+    def test_dashboards_url_not_checked_with_the_flag_off(self, apps_off, monkeypatch):
+        monkeypatch.setenv('OPENSEARCH_DASHBOARDS_URL', 'dashboards.local')
+        assert set(build_handlers(_registry())) == {'on_list_tools', 'on_call_tool'}
+
+    def test_guidance_names_the_real_view_tools(self, apps_on):
+        from tools.tools import TOOL_REGISTRY
+
+        tools = {k: TOOL_REGISTRY[k] for k in ('ListIndexTool', 'SearchIndexTool', 'PPLQueryTool')}
+        note = apps_instructions(tools)
+        assert (
+            '- Results of SearchIndexTool and PPLQueryTool also render as interactive views.'
+            in (note)
+        )
+        assert 'When a tool takes an intent argument' in note
