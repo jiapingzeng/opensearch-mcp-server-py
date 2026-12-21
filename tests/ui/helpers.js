@@ -12,6 +12,7 @@ const { JSDOM } = require('jsdom');
 const UI = path.resolve(__dirname, '../../src/tools/ui');
 // Mirrors UI_RESOURCES[...]['scripts'] in src/tools/ui_resources.py; test_views_js.py checks it.
 const VIEWS = {
+  results: { title: 'OpenSearch results', scripts: ['common.js', 'table.js', 'charts.js', 'results.js'] },
 };
 // Test-only views over the shared runtime; scripts under fixtures/ live in tests/ui.
 const TEST_VIEWS = {

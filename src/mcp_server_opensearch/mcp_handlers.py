@@ -29,6 +29,7 @@ from tools.ui_resources import (
     UI_RESOURCES,
     apps_enabled,
     bound_resource_uris,
+    dashboards_base_url,
     finalize_view_payload,
     is_app_callable,
     is_view_bound,
@@ -122,6 +123,8 @@ def build_handlers(enabled_tools: dict, require_http_request: bool = False) -> d
     serve MCP Apps metadata, arguments, structuredContent and UI resources to clients that are
     not known to lack Apps support.
     """
+    if apps_enabled():
+        dashboards_base_url()  # fail at startup on a malformed URL
     apps = _apps_on(enabled_tools)
 
     def active(ctx) -> bool:

@@ -41,7 +41,9 @@ def rows_view(monkeypatch):
     )
     monkeypatch.setitem(ui_resources.VIEW_BUILDERS, 'test_rows', _test_rows_builder)
     monkeypatch.setitem(ui_resources.VIEW_NOTES, TEST_VIEW_URI, 'The user also sees a table.')
-    monkeypatch.setattr(ui_resources, 'PRESENTATION_KINDS', frozenset({'test_rows'}))
+    monkeypatch.setattr(
+        ui_resources, 'PRESENTATION_KINDS', ui_resources.PRESENTATION_KINDS | {'test_rows'}
+    )
     ui_resources.load_ui_html.cache_clear()
     yield TEST_VIEW_URI
     ui_resources.load_ui_html.cache_clear()
