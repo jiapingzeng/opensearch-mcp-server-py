@@ -89,6 +89,8 @@ def _wire(result):
 def single_mode(monkeypatch):
     from mcp_server_opensearch import global_state
 
+    # The inline handlers predate MCP Apps; test_mcp_apps.py covers the shared ones with it on.
+    monkeypatch.delenv('OPENSEARCH_MCP_APPS_ENABLED', raising=False)
     monkeypatch.setattr(global_state, '_current_mode', 'single')
     with (
         patch('tools.tool_params.get_mode', return_value='single'),
