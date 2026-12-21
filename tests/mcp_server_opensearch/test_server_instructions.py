@@ -421,14 +421,15 @@ class TestGetAppsInstructions:
     def test_none_without_any_view_tool(self):
         from mcp_server_opensearch.server_instructions import get_apps_instructions
 
-        assert get_apps_instructions([], True) is None
+        assert get_apps_instructions([], [], True) is None
 
     def test_lists_only_what_is_given(self):
         from mcp_server_opensearch.server_instructions import get_apps_instructions
 
-        assert get_apps_instructions(['A', 'B'], False) == (
+        assert get_apps_instructions(['When asked, call Browse.'], ['A', 'B'], False) == (
             'This client shows interactive views for some tools. Prefer them when they fit the '
             'request:\n'
+            '- When asked, call Browse.\n'
             '- Results of A and B also render as interactive views.\n'
             'The user can see the view, so summarize what matters instead of repeating its rows '
             'or fields.'
@@ -438,8 +439,8 @@ class TestGetAppsInstructions:
         from mcp_server_opensearch.server_instructions import get_apps_instructions
 
         line = 'When a tool takes an intent argument'
-        assert line in get_apps_instructions(['A', 'B', 'C'], True)
+        assert line in get_apps_instructions([], ['A', 'B', 'C'], True)
         assert '- Results of A, B and C also render' in get_apps_instructions(
-            ['A', 'B', 'C'], True
+            [], ['A', 'B', 'C'], True
         )
-        assert line not in get_apps_instructions(['A'], False)
+        assert line not in get_apps_instructions([], ['A'], False)

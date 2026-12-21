@@ -353,7 +353,17 @@ MCP Apps views (see [MCP Apps](USER_GUIDE.md#mcp-apps-experimental)) are fixed t
 1. **Script**: `src/tools/ui/<view>.js`, which calls `startView({ name, icon, accepts, render })` and builds its DOM from the shared runtime: `common.js` (host bridge, header, notices, intent and suggestions, refresh, export, model context), `table.js` and `charts.js`. Set text with `textContent`; never use HTML sinks.
 2. **Resource**: an entry in `UI_RESOURCES` in `src/tools/ui_resources.py`: `ui://opensearch/<view>` mapped to its name, title, description and `scripts` (`common.js` first). Add `VIEW_NOTES` text for the description hint.
 3. **Builder**: a function in `VIEW_BUILDERS` that turns the tool's raw response into the payload. The tool returns that response as `view_data` next to its unchanged `text`; the handler builds and caps the payload and never sends `view_data`.
-4. **Binding**: `ui_resource_uri`, `ui_kind` (the builder key) and, for read-only tools the view calls back, `ui_app_callable: True` on the tool's `TOOL_REGISTRY` entry. Add the kind to `PRESENTATION_KINDS` when the view shows `intent` and `suggestions`.
+4. **Binding**: `ui_resource_uri`, `ui_kind` (the builder key) and, for read-only tools the view calls back, `ui_app_callable: True` on the tool's `TOOL_REGISTRY` entry. Add the kind to `PRESENTATION_KINDS` when the view shows `intent` and `suggestions`, or to `INTENT_ONLY_KINDS` when it shows `intent` only.
+
+### Task-oriented (`ui_present`) tools
+
+Most views decorate an existing tool's result. A task-oriented tool, such as `ClusterOverviewTool` in `src/tools/present_tools.py`, exists only to fill one view from several read-only APIs, so it is listed only to clients that get views. Its `TOOL_REGISTRY` entry has the binding above plus `ui_present`:
+
+- `requires`: registry keys of the text tools whose data it shows. The handlers list the tool only when Apps apply and every one of them survived tool filtering; with the flag off it does not exist.
+- `optional`: section name mapped to a registry key. When that tool is filtered out, the section is sent as `disabled` instead of being fetched.
+- `instruction`: one line for the model guidance, with `{name}` for the listed display name.
+
+Dependencies are matched by function, so custom display names and multi-mode keys work. A client known not to support Apps does not see the tool, and a call to it returns an error naming the text tools to use. The tool returns a short text summary for the model and the full payload as `view_data`; fetch the sections concurrently over one OpenSearch client, and report a failed section in that section only. Add the tool to its category in `BUILTIN_CATEGORY_TOOLS` (`tool_filter.py`), and to `_KNOWN_SERVERLESS_INCOMPATIBLE` in `tests/tools/test_serverless_filtering.py` unless it belongs in `SERVERLESS_COMPATIBLE_TOOLS`.
 
 Add Python tests for the builder and the binding, and node tests in `tests/ui/` (run `npm ci --ignore-scripts --prefix tests/ui`, then `uv run pytest tests/ui`). List the view in `VIEWS` in `tests/ui/helpers.js` with the same scripts as its resource.
 

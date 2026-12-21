@@ -168,15 +168,19 @@ def _join_names(names: list[str]) -> str:
     return names[0] if len(names) == 1 else f'{", ".join(names[:-1])} and {names[-1]}'
 
 
-def get_apps_instructions(view_tools: list[str], takes_intent: bool) -> str | None:
+def get_apps_instructions(
+    task_lines: list[str], view_tools: list[str], takes_intent: bool
+) -> str | None:
     """Return the paragraph added to the instructions for a client that renders MCP Apps views.
 
-    view_tools are the display names of the listed tools whose results render as views. None
-    when it is empty.
+    task_lines say when to call each listed task-oriented view tool; view_tools are the display
+    names of the other listed tools whose results render as views. None when both are empty.
     """
-    if not view_tools:
+    lines = [f'- {line}' for line in task_lines]
+    if view_tools:
+        lines.append(f'- Results of {_join_names(view_tools)} also render as interactive views.')
+    if not lines:
         return None
-    lines = [f'- Results of {_join_names(view_tools)} also render as interactive views.']
     parts = [
         'This client shows interactive views for some tools. Prefer them when they fit the '
         'request:\n' + '\n'.join(lines)

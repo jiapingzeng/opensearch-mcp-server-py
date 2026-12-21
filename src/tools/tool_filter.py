@@ -225,6 +225,8 @@ BUILTIN_CATEGORY_TOOLS: dict[str, list[str]] = {
         'ExplainTool',
         'MsearchTool',
         'GenericOpenSearchApiTool',
+        # MCP Apps present tool: listed only when Apps apply and its dependencies are on.
+        'ClusterOverviewTool',
     ],
     'memory': [
         'SaveMemoryTool',
