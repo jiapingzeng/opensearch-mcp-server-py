@@ -11,6 +11,7 @@
   --_fg: #2A3947; --_fg-muted: #5A6875; --_fg-subtle: #62666F; --_fg-inverse: #FCFEFF;
   --_border: #D6D9DD; --_border-subtle: #E3E5E8;
   --_primary: #0268BC; --_primary-hover: #025EA9; --_on-primary: #FCFEFF; --_primary-soft: #E3EFF8;
+  --_success: #0F7B68;
   --_warning: #8E6625; --_warning-soft: #F9F5EA; --_warning-border: #E0A130;
   --_danger: #C43D35; --_danger-soft: #F6EBEB; --_danger-border: #C43D35;
   --_green: #0F7B68; --_yellow: #AE7D29; --_red: #C43D35; --_grey: #686C75;
@@ -51,6 +52,7 @@
   --os-accent-hover: var(--_primary-hover);
   --os-on-accent: var(--_on-primary);
   --os-accent-soft: var(--color-background-info, var(--_primary-soft));
+  --os-success: var(--color-text-success, var(--_success));
   --os-warning: var(--color-text-warning, var(--_warning));
   --os-warning-soft: var(--color-background-warning, var(--_warning-soft));
   --os-warning-border: var(--color-border-warning, var(--_warning-border));
@@ -81,6 +83,7 @@
   --_fg: #C6C9CE; --_fg-muted: #959BA2; --_fg-subtle: #959BA2; --_fg-inverse: #0F171F;
   --_border: #2A3540; --_border-subtle: #2A3540;
   --_primary: #0097D1; --_primary-hover: #1AA1D6; --_on-primary: #02020E; --_primary-soft: #01263A;
+  --_success: #6DCCB1;
   --_warning: #F4AE27; --_warning-soft: #4B3616; --_warning-border: #F4AE27;
   --_danger: #FF7E62; --_danger-soft: #3F1D24; --_danger-border: #CD5D56;
   --_green: #129079; --_yellow: #F4AE27; --_red: #CD5D56; --_grey: #798189;
@@ -98,6 +101,7 @@
     --_fg: #C6C9CE; --_fg-muted: #959BA2; --_fg-subtle: #959BA2; --_fg-inverse: #0F171F;
     --_border: #2A3540; --_border-subtle: #2A3540;
     --_primary: #0097D1; --_primary-hover: #1AA1D6; --_on-primary: #02020E; --_primary-soft: #01263A;
+    --_success: #6DCCB1;
     --_warning: #F4AE27; --_warning-soft: #4B3616; --_warning-border: #F4AE27;
     --_danger: #FF7E62; --_danger-soft: #3F1D24; --_danger-border: #CD5D56;
     --_green: #129079; --_yellow: #F4AE27; --_red: #CD5D56; --_grey: #798189;
@@ -123,6 +127,7 @@ body {
 .muted, .stat { color: var(--os-fg-muted); }
 .danger { color: var(--os-danger); }
 .warning { color: var(--os-warning); }
+.success { color: var(--os-success); }
 .spacer { flex: 1; }
 [hidden] { display: none !important; }
 .call-status:empty { display: none; }

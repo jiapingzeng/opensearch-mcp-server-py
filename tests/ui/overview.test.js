@@ -218,6 +218,18 @@ describe('design pass: overview', () => {
     const v = await openView('overview', OV_CAPS, OV_INPUT, overviewResult({ sections: { nodes: table(cols, [['n1', '10.0.0.1', 'dimr', '*', 40, 70, 5, 0.1, 0.1, 0.1, 20]], cols.map((c, i) => (i < 4 ? 'string' : 'number'))) } }));
     assert.deepEqual([...v.doc.querySelectorAll('.section-nodes th button.sort')].map((b) => b.textContent), ['name', 'node.role', 'heap.percent', 'cpu', 'disk.used_percent']);
   });
+
+  test('the no-unassigned-shards note is in the success colour', async () => {
+    const shards = table(['index', 'shard', 'prirep', 'state', 'node'], [['logs', '0', 'p', 'STARTED', 'n1']], ['string', 'string', 'string', 'string', 'string'],
+      { summary: { total: 1, by_state: { STARTED: 1 }, unassigned: 0 } });
+    const v = await openView('overview', OV_CAPS, OV_INPUT, overviewResult({ sections: { shards } }));
+    const note = [...v.doc.querySelectorAll('.section-shards div')].find((d) => d.textContent === 'No unassigned shards.');
+    // jsdom cascades but leaves var() unresolved; resolve it against :root, where hosts send no success colour.
+    const root = v.window.getComputedStyle(v.doc.documentElement);
+    const resolve = (value) => value.replace(/var\((--[\w-]+)(?:,\s*((?:[^()]|\((?:[^()]|\([^()]*\))*\))*))?\)/g,
+      (_, name, fallback) => resolve(root.getPropertyValue(name).trim() || fallback || ''));
+    assert.equal(resolve(v.window.getComputedStyle(note).color), '#6DCCB1', 'dark-theme success colour');
+  });
 });
 
 describe('overview without other views', () => {
