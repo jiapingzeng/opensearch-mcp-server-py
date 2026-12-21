@@ -32,7 +32,7 @@ from unittest.mock import Mock, patch
 
 
 # Shared view components: every view loads common.js, then the components it uses.
-COMPONENTS = {'common.js', 'table.js'}
+COMPONENTS = {'common.js', 'table.js', 'charts.js'}
 # Registered by the rows_view fixture in tests/conftest.py.
 TEST_VIEW_URI = 'ui://opensearch/test-rows'
 
@@ -446,11 +446,6 @@ class TestToolVisibility:
             'visibility': ['model']
         }
 
-    def test_registry_binds_no_views_yet(self):
-        from tools.tools import TOOL_REGISTRY
-
-        assert not any(v.get('ui_resource_uri') for v in TOOL_REGISTRY.values())
-
 
 class TestDescriptions:
     def test_note_only_for_known_clients(self, rows_view):
@@ -490,6 +485,12 @@ class TestRegistry:
         urls = re.findall(r'https?://[^\s\'"]*', html)
         assert urls == ['http://www.w3.org/2000/svg']  # SVG namespace, not a load
         assert html.count('</script>') == 1  # no script text can close the inline script early
+
+    @pytest.mark.parametrize('uri', sorted(UI_RESOURCES))
+    def test_view_assembles_and_is_self_contained(self, uri):
+        html = load_ui_html(uri)
+        self._check_self_contained(html)
+        assert html.count('startView(') == 2  # definition and one call
 
     def test_runtime_assembles_and_is_self_contained(self, rows_view):
         html = load_ui_html(rows_view)
