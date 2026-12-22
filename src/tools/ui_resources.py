@@ -6,6 +6,8 @@
 import json
 import logging
 import os
+from functools import lru_cache
+from importlib import resources
 from typing import Any
 
 
@@ -24,7 +26,7 @@ OMITTED_ERROR = 'error'
 # Never app-callable, even if a view were bound to them: they can reach any API path.
 ALWAYS_MODEL_ONLY_TOOLS = frozenset({'GenericOpenSearchApiTool'})
 
-# View URI -> name, description, html and clipboard. Static per build: hosts may
+# View URI -> name, title, description, scripts and clipboard. Static per build: hosts may
 # prefetch and cache these, so no per-request data.
 UI_RESOURCES: dict[str, dict[str, Any]] = {}
 
@@ -42,9 +44,19 @@ def apps_enabled() -> bool:
     return os.getenv(APPS_ENABLED_ENV, '').strip().lower() == 'true'
 
 
+@lru_cache(maxsize=None)
 def load_ui_html(uri: str) -> str:
-    """Return the view's self-contained HTML document."""
-    return UI_RESOURCES[uri]['html']
+    """Assemble the packaged shell, shared CSS and the view's scripts into one HTML document."""
+    spec = UI_RESOURCES[uri]
+    ui = resources.files('tools.ui')
+    shell = ui.joinpath('shell.html').read_text(encoding='utf-8')
+    style = ui.joinpath('common.css').read_text(encoding='utf-8')
+    script = '\n'.join(ui.joinpath(name).read_text(encoding='utf-8') for name in spec['scripts'])
+    return (
+        shell.replace('{{title}}', spec['title'])
+        .replace('/*{{style}}*/', style)
+        .replace('/*{{script}}*/', script)
+    )
 
 
 def bound_resource_uris(enabled_tools: dict) -> list[str]:
