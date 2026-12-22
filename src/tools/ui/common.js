@@ -24,6 +24,8 @@ var toolInput = null;
 var currentView = null;
 var refreshedAt = null;
 var callPending = false;
+// Bumped by every render, so a call started before a refresh can drop its now-stale result.
+var renderGeneration = 0;
 var nextId = 1;
 var pending = {};
 
@@ -79,6 +81,7 @@ var ICONS = {
   bars: [{ d: 'M8.5,10 L2.5,10 C2.22,10 2,9.78 2,9.5 C2,9.22 2.22,9 2.5,9 L8,9 L8,6 L2.5,6 C2.22,6 2,5.78 2,5.5 C2,5.22 2.22,5 2.5,5 L13,5 L13,2 L2.5,2 C2.22,2 2,1.78 2,1.5 C2,1.22 2.22,1 2.5,1 L13.5,1 C13.78,1 14,1.22 14,1.5 L14,5.5 C14,5.78 13.78,6 13.5,6 L9,6 L9,9 L11.5,9 C11.78,9 12,9.22 12,9.5 L12,13.5 C12,13.78 11.78,14 11.5,14 L2.5,14 C2.22,14 2,13.78 2,13.5 C2,13.22 2.22,13 2.5,13 L11,13 L11,10 L8.5,10 Z M0,0.5 C0,0.22 0.22,0 0.5,0 C0.78,0 1,0.22 1,0.5 L1,14.5 C1,14.78 0.78,15 0.5,15 C0.22,15 0,14.78 0,14.5 L0,0.5 Z' }],
   line: [{ d: 'M12.65,3.48 C12.9,3.7 13.21,3.87 13.54,3.95 L11.24,9.43 C10.98,9.22 10.67,9.08 10.32,9.03 L12.65,3.48 Z M9.15,9.19 C8.84,9.34 8.57,9.56 8.38,9.83 L6.8,7.83 C7.12,7.69 7.39,7.48 7.59,7.21 L9.15,9.19 Z M5.58,7.96 L3.45,12.22 C3.32,12.47 3.02,12.57 2.78,12.45 C2.53,12.32 2.43,12.02 2.55,11.78 L4.69,7.51 C4.94,7.73 5.24,7.88 5.58,7.96 Z M1,15 L14.5,15 C14.78,15 15,15.22 15,15.5 C15,15.78 14.78,16 14.5,16 L0.5,16 C0.22,16 0,15.78 0,15.5 L0,1.5 C0,1.22 0.22,1 0.5,1 C0.78,1 1,1.22 1,1.5 L1,15 Z M6,7 C5.45,7 5,6.55 5,6 C5,5.45 5.45,5 6,5 C6.55,5 7,5.45 7,6 C7,6.55 6.55,7 6,7 Z M10,12 C9.45,12 9,11.55 9,11 C9,10.45 9.45,10 10,10 C10.55,10 11,10.45 11,11 C11,11.55 10.55,12 10,12 Z M14,3 C13.45,3 13,2.55 13,2 C13,1.45 13.45,1 14,1 C14.55,1 15,1.45 15,2 C15,2.55 14.55,3 14,3 Z' }],
   table: [{ d: 'M16,3 L16,4 L16,14 C16,15.1 15.1,16 14,16 L2,16 C0.9,16 0,15.1 0,14 L0,2 C0,0.9 0.9,0 2,0 L14,0 C15.1,0 16,0.9 16,2 L16,3 Z M15,3 L15,2 C15,1.45 14.55,1 14,1 L2,1 C1.45,1 1,1.45 1,2 L1,3 L15,3 Z M15,4 L1,4 L1,14 C1,14.55 1.45,15 2,15 L14,15 C14.55,15 15,14.55 15,14 L15,4 Z M4.5,6 C4.78,6 5,6.22 5,6.5 C5,6.78 4.78,7 4.5,7 L2.5,7 C2.22,7 2,6.78 2,6.5 C2,6.22 2.22,6 2.5,6 L4.5,6 Z M13.5,6 C13.78,6 14,6.22 14,6.5 C14,6.78 13.78,7 13.5,7 L7.5,7 C7.22,7 7,6.78 7,6.5 C7,6.22 7.22,6 7.5,6 L13.5,6 Z M4.5,9 C4.78,9 5,9.22 5,9.5 C5,9.78 4.78,10 4.5,10 L2.5,10 C2.22,10 2,9.78 2,9.5 C2,9.22 2.22,9 2.5,9 L4.5,9 Z M13.5,9 C13.78,9 14,9.22 14,9.5 C14,9.78 13.78,10 13.5,10 L7.5,10 C7.22,10 7,9.78 7,9.5 C7,9.22 7.22,9 7.5,9 L13.5,9 Z M4.5,12 C4.78,12 5,12.22 5,12.5 C5,12.78 4.78,13 4.5,13 L2.5,13 C2.22,13 2,12.78 2,12.5 C2,12.22 2.22,12 2.5,12 L4.5,12 Z M13.5,12 C13.78,12 14,12.22 14,12.5 C14,12.78 13.78,13 13.5,13 L7.5,13 C7.22,13 7,12.78 7,12.5 C7,12.22 7.22,12 7.5,12 L13.5,12 Z' }],
+  cluster: [{ d: 'M4,3 C3.45,3 3,3.45 3,4 L3,12 C3,12.55 3.45,13 4,13 L12,13 C12.55,13 13,12.55 13,12 L13,4 C13,3.45 12.55,3 12,3 L4,3 Z M14,11 L14,12 C14,13.1 13.1,14 12,14 L11,14 L11,16 L10,16 L10,14 L8.5,14 L8.5,16 L7.5,16 L7.5,14 L6,14 L6,16 L5,16 L5,14 L4,14 C2.9,14 2,13.1 2,12 L2,11 L0,11 L0,10 L2,10 L2,8.5 L0,8.5 L0,7.5 L2,7.5 L2,6 L0,6 L0,5 L2,5 L2,4 C2,2.9 2.9,2 4,2 L5,2 L5,0 L6,0 L6,2 L7.5,2 L7.5,0 L8.5,0 L8.5,2 L10,2 L10,0 L11,0 L11,2 L12,2 C13.1,2 14,2.9 14,4 L14,5 L16,5 L16,6 L14,6 L14,7.5 L16,7.5 L16,8.5 L14,8.5 L14,10 L16,10 L16,11 L14,11 Z' }, { d: 'M6 5h4a1 1 0 0 1 1 1v4a1 1 0 0 1-1 1h-4a1 1 0 0 1-1-1v-4a1 1 0 0 1 1-1z' }],
   sparkle: [{ d: 'M7.92 4.25L9.1 7.24L12.08 8.42L9.1 9.6L7.92 12.58L6.74 9.6L3.75 8.42L6.74 7.24L7.92 4.25Z' }, { d: 'M7.92 3.83C8.09 3.83 8.24 3.94 8.3 4.1L9.42 6.92L12.24 8.03C12.4 8.09 12.5 8.25 12.5 8.42C12.5 8.59 12.4 8.74 12.24 8.8L9.42 9.92L8.3 12.74C8.24 12.9 8.09 13 7.92 13C7.75 13 7.59 12.9 7.53 12.74L6.42 9.92L3.6 8.8C3.44 8.74 3.33 8.59 3.33 8.42C3.33 8.25 3.44 8.09 3.6 8.03L6.42 6.92L7.53 4.1C7.59 3.94 7.75 3.83 7.92 3.83ZM7.92 5.39L7.13 7.39C7.08 7.5 7 7.58 6.89 7.63L4.89 8.42L6.89 9.21C7 9.25 7.08 9.33 7.13 9.44L7.92 11.45L8.71 9.44C8.75 9.33 8.83 9.25 8.94 9.21L10.95 8.42L8.94 7.63C8.83 7.58 8.75 7.5 8.71 7.39L7.92 5.39Z' }, { d: 'M4.17 3L4.7 4.14L5.83 4.67L4.7 5.2L4.17 6.33L3.64 5.2L2.5 4.67L3.64 4.14L4.17 3Z' }],
   play: [{ d: 'M4.61,3.06 C4.34,2.89 4,3.09 4,3.42 L4,12.59 C4,12.91 4.34,13.11 4.61,12.94 L11.81,8.36 C12.06,8.19 12.06,7.81 11.81,7.65 L4.61,3.06 Z M5.15,2.22 L12.35,6.8 C13.22,7.36 13.22,8.65 12.35,9.2 L5.15,13.78 C4.21,14.38 3,13.7 3,12.59 L3,3.42 C3,2.31 4.21,1.62 5.15,2.22 Z' }],
 };
@@ -102,6 +105,38 @@ function iconButton(label, name, onClick, cls) {
   return b;
 }
 function withIcon(node, name) { node.insertBefore(icon(name), node.firstChild); return node; }
+// KPI tile: a label, a value (text or node), an optional sub line and tone ('alert' or 'warn').
+function kpiTile(label, value, sub, tone, cls) {
+  var box = el('div', null, 'kpi' + (tone ? ' ' + tone : '') + (cls ? ' ' + cls : ''));
+  box.appendChild(el('div', label, 'kpi-label'));
+  var v = el('div', null, 'kpi-value');
+  if (value !== null && typeof value === 'object') v.appendChild(value); else v.textContent = value === null || value === undefined ? '\u2014' : String(value);
+  box.appendChild(v);
+  if (sub) box.appendChild(typeof sub === 'string' ? el('div', sub, 'kpi-sub') : sub);
+  return box;
+}
+// A small decorative bar for a 0-1 fraction, beside the number it shows.
+function inlineBar(fraction, tone) {
+  var bar = el('span', null, 'inline-bar');
+  bar.setAttribute('aria-hidden', 'true');
+  var fill = el('span', null, tone || '');
+  fill.style.width = Math.round(Math.max(0, Math.min(1, fraction)) * 100) + '%';
+  bar.appendChild(fill);
+  return bar;
+}
+// A bar for a 0-100 percentage. `tone` is '', 'ok', 'warn' or 'high'; `marks` are { at, label }
+// ticks (the disk watermark). The label is the bar's accessible text.
+function usageBar(pct, label, tone, marks) {
+  var bar = el('div', null, 'usage');
+  bar.setAttribute('role', 'img');
+  bar.setAttribute('aria-label', label);
+  bar.title = label;
+  var fill = el('div', null, 'usage-fill' + (tone ? ' ' + tone : ''));
+  fill.style.width = Math.max(0, Math.min(100, Number(pct) || 0)) + '%';
+  bar.appendChild(fill);
+  (marks || []).forEach(function (m) { var t = el('div', null, 'usage-mark'); t.style.left = m.at + '%'; t.title = m.label; bar.appendChild(t); });
+  return bar;
+}
 // A disclosure holding less-used actions. Picking one closes it; Escape and outside clicks too.
 function overflowMenu(label, items, cls) {
   var menu = el('details', null, 'menu' + (cls ? ' ' + cls : ''));
@@ -218,6 +253,20 @@ function compare(a, b) {
   if (na && nb) return a < b ? -1 : a > b ? 1 : 0;
   return collator.compare(rawText(a), rawText(b));
 }
+// Byte sizes in 1024-based units with 3 significant digits: 512 B, 7.50 KiB, 141 KiB, 1.20 TiB.
+function formatBytes(n) {
+  if (typeof n !== 'number' || !isFinite(n)) return cellText(n);
+  var units = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB'];
+  var i = 0, v = Math.abs(n), sign = n < 0 ? '-' : '';
+  while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+  if (i === 0) return sign + String(Math.round(v)) + ' B';
+  var r = Number(v.toPrecision(3));
+  if (r >= 1000) {
+    if (Math.round(v) < 1024 || i === units.length - 1) return sign + String(Math.round(v)) + ' ' + units[i];
+    v /= 1024; i++; r = Number(v.toPrecision(3));
+  }
+  return sign + r.toFixed(r < 10 ? 2 : r < 100 ? 1 : 0) + ' ' + units[i];
+}
 // Thousands separators; at most 3 decimals from 1 up, 3 significant digits below 1 and
 // exponent notation below 1e-6, so a non-zero value never shows as 0. -0 shows as 0.
 function formatNumber(n) {
@@ -229,6 +278,12 @@ function formatNumber(n) {
   if (abs >= 1) return n.toLocaleString('en-US', { maximumFractionDigits: 3 });
   if (abs < 1e-6) return Number(n.toPrecision(3)).toExponential();
   return n.toLocaleString('en-US', { maximumSignificantDigits: 3 });
+}
+function formatPercent(n) {
+  if (typeof n !== 'number' || !isFinite(n)) return cellText(n);
+  if (n === 0) return '0%';
+  if (Math.abs(n) < 0.05) return n < 0 ? '>-0.1%' : '<0.1%';
+  return n.toLocaleString('en-US', { maximumFractionDigits: 1 }) + '%';
 }
 // "1 row", "2 rows", "1,500 rows"; `many` for irregular plurals.
 function plural(n, one, many) {
@@ -454,6 +509,21 @@ function refreshButton(data) {
   return b;
 }
 
+// Calls to another read-only tool, such as one section of a task-oriented view.
+// Resolves to { result } on success or { error } with readable text; never rejects.
+function callTool(name, args) {
+  return request('tools/call', { name: name, arguments: args }, CALL_TIMEOUT_MS).then(function (result) {
+    if (!result || result.isError) return { error: resultText(result) || 'The tool returned an error.', result: result };
+    return { result: result };
+  }, function (err) {
+    return { error: 'The host could not call ' + name + ' (' + ((err && err.message) || 'unknown error') + ').' };
+  });
+}
+// Returns a check that stays true until the view next renders.
+function sameRender() {
+  var g = renderGeneration;
+  return function () { return g === renderGeneration; };
+}
 // View header: icon, title with status badges, a meta line (tool, cluster, stats, refresh time,
 // call status) and compact actions. opts: { icon, badges: [nodes], after: node under the meta line }.
 function header(data, title, stats, actions, opts) {
@@ -652,6 +722,7 @@ function contextControls(data, getColumns, getRows) {
 }
 
 function show(result) {
+  renderGeneration++;
   app.textContent = '';
   app.classList.remove('stale');
   var data = result && result.structuredContent;

@@ -920,7 +920,7 @@ The following categories are available out of the box. Only `core_tools` (and `m
 
 | Category | Tools | Default |
 |----------|-------|---------|
-| `core_tools` | ListIndexTool, IndexMappingTool, SearchIndexTool, GetShardsTool, ClusterHealthTool, CountTool, ExplainTool, MsearchTool, GenericOpenSearchApiTool | Enabled |
+| `core_tools` | ListIndexTool, IndexMappingTool, SearchIndexTool, GetShardsTool, ClusterHealthTool, CountTool, ExplainTool, MsearchTool, GenericOpenSearchApiTool, and with MCP Apps on, ClusterOverviewTool | Enabled |
 | `memory` | SaveMemoryTool, SearchMemoryTool, DeleteMemoryTool | Auto-enabled when registered |
 | `observability` | PPLQueryTool | Disabled |
 | `skills` | DataDistributionTool, LogPatternAnalysisTool, MetricChangeAnalysisTool | Disabled |
@@ -1008,10 +1008,21 @@ Calls a view makes go through the same tool filters, `allow_write` setting, cred
 | View | Tools | What it shows |
 |------|-------|---------------|
 | `ui://opensearch/results` | `SearchIndexTool`, `PPLQueryTool` | Hits or rows as a table with total, took time and shards, and search aggregations as tables |
+| `ui://opensearch/cluster-overview` | `ClusterOverviewTool` | Health, nodes, indices by health with the largest first, shards with unassigned reasons and allocation explanations, and disk use per node |
 
 The results view lets the user sort, pick columns, expand a row to JSON, filter with value chips, see column stats (missing, distinct, top values), page through search hits, and copy or download the rows. PPL `stats` results show as a bar chart, and results over time as a line or area chart split by one category into up to 8 series. Refresh and paging call the same tool again with the same arguments.
 
 The PPL editor in the results view lets the user edit the query and run it through `PPLQueryTool`. It can run any PPL query, with the same credentials, cluster, tool filters and `allow_write` setting as the assistant's calls; the assistant sees only its own calls. With `OPENSEARCH_DASHBOARDS_URL` set, in single mode, "View in OpenSearch Dashboards" opens the PPL query in Discover; for `SearchIndexTool` it opens the index without the query DSL, which Discover cannot take.
+
+### Cluster overview
+
+`ClusterOverviewTool` is a task-oriented tool in `core_tools`: one call fills the cluster overview view from several read-only APIs, and the model gets a short text summary. It exists only for clients that get views.
+
+- **Sections**: health, nodes, indices, shards (up to 3 unassigned shards are explained with `_cluster/allocation/explain`) and disk allocation. Sections are fetched concurrently; a failed section shows its error and the others still render. The optional `sections` argument limits a call to some sections, which the view uses to refresh one section.
+- **Listing**: the tool is listed only when the Apps gate passes and `ClusterHealthTool`, `ListIndexTool` and `GetShardsTool` survived tool filtering. Without `CatNodesTool` or `GetAllocationTool`, the nodes or disk section is off. Dependencies are matched by tool, so custom display names work.
+- **APIs called**: besides the `_cluster/health` and `_cat` APIs of its dependency tools, the shards section calls the read-only `_cluster/allocation/explain` (sent as a `POST` with the shard in the body, permission `cluster:monitor/allocation/explain`) for unassigned shards, which no other tool here calls. One OpenSearch client serves every section of a call.
+- **Other clients**: a client known not to support Apps never sees the tool, and a call to it returns an error naming the text tools to use instead. On stateless streamable HTTP before protocol 2026-07-28 a client's capabilities are unknown, so it sees the tool and gets its text summary.
+- **Arguments**: optional `intent` and, in multi mode, `opensearch_cluster_name`, which the view passes on every refresh.
 
 ### Model guidance
 

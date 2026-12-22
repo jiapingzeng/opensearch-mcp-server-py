@@ -7,7 +7,10 @@ var CHIP_MAX_VALUES = 8;
 var CHIP_MAX_COLUMNS = 3;
 var STATS_TOP_VALUES = 5;
 var NUMERIC_TYPES = ['byte', 'short', 'integer', 'int', 'long', 'bigint', 'float', 'double', 'half_float',
-  'scaled_float', 'decimal', 'unsigned_long', 'number'];
+  'scaled_float', 'decimal', 'unsigned_long', 'number', 'bytes'];
+var STATUS_COLUMNS = ['health', 'status', 'state'];
+// Values shown OuiHealth style, with a coloured dot before the word.
+var HEALTH_VALUES = ['green', 'yellow', 'red', 'started', 'unassigned', 'initializing', 'relocating', 'open', 'close'];
 
 function isNumericType(t) { return NUMERIC_TYPES.indexOf(String(t || '').toLowerCase()) >= 0; }
 
@@ -44,6 +47,7 @@ function columnTypes(columns, rows, declared, exact) {
 var TABLE_CELL_MAX = 40;
 
 function formatCell(v, type) {
+  if (type === 'bytes') return formatBytes(v);
   if (typeof v === 'number' && isNumericType(type)) return formatNumber(v);
   if (isExactInteger(v, type)) return formatNumber(BigInt(v));
   return cellText(v, TABLE_CELL_MAX);
@@ -100,6 +104,13 @@ function flattenColumns(columns, rows, types, maxColumns) {
 
 function newTableState() { return { sort: null, hidden: dict(), filters: dict(), stats: '' }; }
 
+// 0-100 utilisation columns from _cat (heap.percent, disk.percent, cpu): shown with a small bar.
+function isPercentColumn(name, type) {
+  return isNumericType(type) && /(^|[._])(percent|used_percent)$|^cpu$/.test(String(name));
+}
+function percentTone(v) { return v >= 90 ? 'high' : v >= 85 ? 'warn' : ''; }
+
+// opts.barColumns: names of numeric columns drawn with a bar relative to the column's largest value.
 function buildTable(columns, rows, types, state, opts) {
   opts = opts || {};
   var selected = new Set();
@@ -120,6 +131,12 @@ function buildTable(columns, rows, types, state, opts) {
     picker.appendChild(list);
     wrap.appendChild(picker);
   }
+  var barMax = dict();
+  (opts.barColumns || []).forEach(function (name) {
+    var i = columns.indexOf(name);
+    if (i < 0) return;
+    barMax[name] = rows.reduce(function (m, r) { return typeof r[i] === 'number' && r[i] > m ? r[i] : m; }, 0);
+  });
   var scroll = el('div', null, 'scroll');
   var table = el('table');
   var thead = el('thead'), tbody = el('tbody');
@@ -199,9 +216,23 @@ function buildTable(columns, rows, types, state, opts) {
       var cls = [];
       if (v === null || v === undefined) cls.push('null');
       if (isNumericType(types[i])) cls.push('num');
+      if (STATUS_COLUMNS.indexOf(columns[i]) >= 0 && typeof v === 'string' && /^[a-z_]+$/i.test(v)) {
+        cls.push('status-' + v.toLowerCase());
+        if (HEALTH_VALUES.indexOf(v.toLowerCase()) >= 0) cls.push('health-cell', 'status-text-' + v.toLowerCase());
+      }
       var td = el('td', null, cls.join(' '));
-      td.appendChild(el('span', formatCell(v, types[i]), 'cell'));
-      if (v !== null && v !== undefined) td.title = rawText(v);
+      var action = opts.rowAction;
+      if (action && columns[i] === action.column && v !== null && v !== undefined && (!action.when || action.when(row))) {
+        // The cell is a button so the action works from the keyboard; the row stays plain.
+        var act = button(formatCell(v, types[i]), function (ev) { ev.stopPropagation(); action.run(row); }, 'cell link row-action');
+        act.setAttribute('aria-label', action.label(row));
+        td.appendChild(act);
+      } else {
+        if (typeof v === 'number' && isPercentColumn(columns[i], types[i])) td.appendChild(inlineBar(v / 100, percentTone(v)));
+        else if (typeof v === 'number' && barMax[columns[i]] > 0) td.appendChild(inlineBar(v / barMax[columns[i]]));
+        td.appendChild(el('span', formatCell(v, types[i]), 'cell'));
+      }
+      if (v !== null && v !== undefined) td.title = types[i] === 'bytes' && typeof v === 'number' ? plural(v, 'byte') : rawText(v);
       tr.appendChild(td);
     });
     if (opts.detail) tr.addEventListener('click', function () { toggleDetail(entry); });
@@ -383,6 +414,7 @@ function statsPanel(columns, types, state, getRows) {
     if (i < 0) return;
     var info = getRows(columns[i]);
     var s = fieldStats(info.rows, i, types[i]);
+    var fmt = function (v) { return types[i] === 'bytes' ? formatBytes(v) : formatNumber(v); };
     var scope = columns[i] + ' over ' + plural(s.count, 'row');
     if (info.filters.length) scope += ' matching ' + info.filters.join(' and ');
     if (info.ignored) scope += '; its own filter (' + info.ignored + ') is not applied';
@@ -390,7 +422,7 @@ function statsPanel(columns, types, state, getRows) {
     var t = el('table');
     var add = function (k, v) { var tr = el('tr'); tr.appendChild(el('th', k)); tr.appendChild(el('td', v, 'num')); t.appendChild(tr); };
     add('missing', formatNumber(s.missing)); add('distinct', formatNumber(s.distinct));
-    if (s.min !== undefined) { add('min', formatNumber(s.min)); add('max', formatNumber(s.max)); add('avg', formatNumber(s.avg)); }
+    if (s.min !== undefined) { add('min', fmt(s.min)); add('max', fmt(s.max)); add('avg', fmt(s.avg)); }
     panel.appendChild(t);
     if (s.top.length) {
       panel.appendChild(el('div', 'Top values', 'label'));

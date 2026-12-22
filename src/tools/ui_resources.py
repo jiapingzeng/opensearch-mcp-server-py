@@ -20,6 +20,7 @@ logger = logging.getLogger(__name__)
 APPS_ENABLED_ENV = 'OPENSEARCH_MCP_APPS_ENABLED'
 DASHBOARDS_URL_ENV = 'OPENSEARCH_DASHBOARDS_URL'
 RESULTS_VIEW_URI = 'ui://opensearch/results'
+CLUSTER_OVERVIEW_VIEW_URI = 'ui://opensearch/cluster-overview'
 STRUCTURED_CONTENT_VERSION = 1
 STRUCTURED_CONTENT_MAX_BYTES = 1024 * 1024
 STRUCTURED_CONTENT_MAX_ROWS = 500
@@ -34,6 +35,8 @@ ALWAYS_MODEL_ONLY_TOOLS = frozenset({'GenericOpenSearchApiTool'})
 
 # Kinds whose tools take the intent and suggestions presentation arguments.
 PRESENTATION_KINDS: frozenset[str] = frozenset({'search_hits', 'ppl_rows'})
+# Task-oriented present tools take intent only.
+INTENT_ONLY_KINDS: frozenset[str] = frozenset({'cluster_overview'})
 INTENT_MAX_CHARS = 2000
 SUGGESTIONS_MAX_ITEMS = 3
 SUGGESTION_MAX_CHARS = 120
@@ -63,6 +66,14 @@ UI_RESOURCES: dict[str, dict[str, Any]] = {
         'title': 'OpenSearch results',
         'description': 'Table, charts and JSON view for OpenSearch search hits and PPL rows.',
         'scripts': _SHARED_SCRIPTS + _TABLE_SCRIPTS + ['charts.js', 'results.js'],
+        'clipboard': True,
+    },
+    CLUSTER_OVERVIEW_VIEW_URI: {
+        'name': 'opensearch-cluster-overview',
+        'title': 'OpenSearch cluster overview',
+        'description': 'Cluster dashboard: health, nodes, indices, shards with unassigned '
+        'reasons, and disk allocation, each refreshable on its own.',
+        'scripts': _SHARED_SCRIPTS + _TABLE_SCRIPTS + ['health_card.js', 'overview.js'],
         'clipboard': True,
     },
 }
@@ -208,8 +219,10 @@ def tool_ui_meta(tool_key: str, tool_info: dict) -> dict:
 
 
 def takes_presentation_args(tool_info: dict) -> bool:
-    """Return True when the tool's view shows intent and suggestions."""
-    return is_view_bound(tool_info) and tool_info.get('ui_kind') in PRESENTATION_KINDS
+    """Return True when the tool's view shows intent (and, for query views, suggestions)."""
+    return is_view_bound(tool_info) and tool_info.get('ui_kind') in (
+        PRESENTATION_KINDS | INTENT_ONLY_KINDS
+    )
 
 
 def takes_suggestions(tool_info: dict) -> bool:
@@ -804,6 +817,95 @@ def ppl_rows_payload(response: Any, cluster: str, query: str) -> dict | None:
     return _structured('ppl_rows', cluster, columns, rows, meta)
 
 
+# _cat sizes use 1024-based units; see the OpenSearch ByteSizeUnit.
+_BYTE_UNITS = {'b': 1, 'kb': 1 << 10, 'mb': 1 << 20, 'gb': 1 << 30, 'tb': 1 << 40, 'pb': 1 << 50}
+_BYTE_RE = re.compile(r'^(\d+(?:\.\d+)?)(b|kb|mb|gb|tb|pb)$')
+# No leading zeros, so values such as "007" stay strings.
+_NUMBER_RE = re.compile(r'^-?(?:0|[1-9]\d*)(?:\.\d+)?$')
+# Names, addresses and ordinals that look numeric but are labels, not quantities.
+_IDENTIFIER_COLUMNS = frozenset(
+    {
+        'index',
+        'node',
+        'id',
+        'ip',
+        'host',
+        'name',
+        'shard',
+        'prirep',
+        'uuid',
+        'alias',
+        'pid',
+        'port',
+    }
+)
+_IDENTIFIER_SUFFIXES = ('.id', '_id', 'uuid', '.name', '.ip')
+
+
+def _is_identifier(column: str) -> bool:
+    name = str(column).lower()
+    return name in _IDENTIFIER_COLUMNS or name.endswith(_IDENTIFIER_SUFFIXES)
+
+
+def _column_type(column: str, values: list) -> str:
+    present = [v for v in values if v is not None and v != '']
+    if _is_identifier(column) or not present or not all(isinstance(v, str) for v in present):
+        return 'string'
+    if all(_NUMBER_RE.match(v) for v in present):
+        return 'number'
+    if all(_BYTE_RE.match(v.lower()) for v in present):
+        return 'bytes'
+    return 'string'
+
+
+def _convert(value: Any, column_type: str) -> Any:
+    if value is None or value == '':
+        return None
+    if column_type == 'number':
+        return float(value) if '.' in value else int(value)
+    if column_type == 'bytes':
+        amount, unit = _BYTE_RE.match(value.lower()).groups()
+        return round(float(amount) * _BYTE_UNITS[unit])
+    return value
+
+
+def cat_table_payload(entries: Any, cluster: str, source: str) -> dict | None:
+    """Normalize _cat JSON rows into the cat_table view shape, typing numbers and byte sizes."""
+    if not isinstance(entries, list) or not all(isinstance(e, dict) for e in entries):
+        return None
+    columns: list[str] = []
+    for entry in entries:
+        for key in entry:
+            if key not in columns:
+                columns.append(key)
+    types = [_column_type(c, [e.get(c) for e in entries]) for c in columns]
+    rows = [[_convert(e.get(c), t) for c, t in zip(columns, types)] for e in entries]
+    rows, exact = _exact_rows(columns, rows)
+    meta = {'source': source, 'column_types': types}
+    if exact:
+        meta['integer_strings'] = exact
+    return _structured('cat_table', cluster, columns, rows, meta)
+
+
+HEALTH_FIELDS = (
+    'cluster_name',
+    'status',
+    'timed_out',
+    'number_of_nodes',
+    'number_of_data_nodes',
+    'active_primary_shards',
+    'active_shards',
+    'relocating_shards',
+    'initializing_shards',
+    'unassigned_shards',
+    'delayed_unassigned_shards',
+    'number_of_pending_tasks',
+    'number_of_in_flight_fetch',
+    'task_max_waiting_in_queue_millis',
+    'active_shards_percent_as_number',
+)
+
+
 def _cluster(args: Any) -> str:
     return getattr(args, 'opensearch_cluster_name', '') or ''
 
@@ -816,6 +918,8 @@ VIEW_BUILDERS: dict[str, Any] = {
     'ppl_rows': lambda raw, args: ppl_rows_payload(
         raw, _cluster(args), getattr(args, 'query', '')
     ),
+    # Present tools build their whole payload, already capped, and hand it over as view_data.
+    'cluster_overview': lambda raw, args: raw if isinstance(raw, dict) else None,
 }
 
 
@@ -837,6 +941,37 @@ def _cap_table(columns: list, rows: list) -> tuple[list, list, bool]:
         rows = [row[:STRUCTURED_CONTENT_MAX_COLUMNS] for row in rows]
         truncated = True
     return columns, rows, truncated
+
+
+def cap_section_tables(payload: dict, tables: list[dict]) -> dict:
+    """Cap the tables of a multi-section payload in place: rows, columns, then bytes.
+
+    Each table is a dict with columns, rows and meta. A cut table gets meta.truncated and the
+    original row_count or column_count; the largest table is halved until the payload fits.
+    """
+    for table in tables:
+        meta = table.setdefault('meta', {})
+        rows, cols = len(table['rows']), len(table['columns'])
+        table['columns'], table['rows'], cut = _cap_table(table['columns'], table['rows'])
+        if isinstance(meta.get('column_types'), list):
+            meta['column_types'] = meta['column_types'][:STRUCTURED_CONTENT_MAX_COLUMNS]
+        if cut:
+            meta['truncated'] = True
+            if len(table['rows']) < rows:
+                meta['row_count'] = rows
+            if len(table['columns']) < cols:
+                meta['column_count'] = cols
+    size = _serialized_size(payload)
+    while size > STRUCTURED_CONTENT_MAX_BYTES:
+        candidates = [t for t in tables if t['rows']]
+        if not candidates:
+            break
+        target = max(candidates, key=lambda t: _serialized_size(t['rows']))
+        target['meta'].setdefault('row_count', len(target['rows']))
+        target['meta']['truncated'] = True
+        target['rows'] = target['rows'][: len(target['rows']) // 2]
+        size = _serialized_size(payload)
+    return payload
 
 
 def _too_large(payload: dict, size: int) -> dict:

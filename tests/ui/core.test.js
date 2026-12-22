@@ -398,6 +398,16 @@ describe('truncation notice', () => {
 describe('formatting and plurals', () => {
   const { window: w } = load('rows', { assembled: false });
 
+  test('byte sizes use 3 significant digits', () => {
+    assert.equal(w.formatBytes(512), '512 B');
+    assert.equal(w.formatBytes(7680), '7.50 KiB');
+    assert.equal(w.formatBytes(141 * 1024 + 300), '141 KiB');
+    assert.equal(w.formatBytes(1.2 * 2 ** 40), '1.20 TiB');
+    assert.equal(w.formatBytes(99.97 * 1024), '100 KiB');
+    assert.equal(w.formatBytes(1048575), '1.00 MiB');
+    assert.equal(w.formatBytes(-2048), '-2.00 KiB');
+  });
+
   test('counts and plurals', () => {
     assert.equal(w.formatNumber(1234567), '1,234,567');
     assert.equal(w.plural(1, 'row'), '1 row');
@@ -553,6 +563,13 @@ describe('keys that shadow Object.prototype', () => {
     assert.equal(json[0].__proto__, 'x');  // own property, parsed back by JSON.parse
     v.doc.querySelector('tbody tr.row td:not(.select)').click();
     assert.match(v.doc.querySelector('tr.detail pre').textContent, /"__proto__": "x"/);
+  });
+
+  test('a health column with a value named like a prototype member gets no status colour', async () => {
+    const v = await openView('rows', {}, INPUT, rowsResult({ columns: ['index', 'health'], rows: [['a', 'constructor'], ['b', 'green']] }));
+    const cells = [...v.doc.querySelectorAll('tbody tr.row')].map((tr) => tr.querySelectorAll('td:not(.select)')[1].className);
+    assert.doesNotMatch(cells[0], /status-text-constructor/);
+    assert.match(cells[1], /status-text-green/);
   });
 });
 
