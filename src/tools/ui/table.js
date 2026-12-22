@@ -6,18 +6,29 @@
 var CHIP_MAX_VALUES = 8;
 var CHIP_MAX_COLUMNS = 3;
 var STATS_TOP_VALUES = 5;
-var NUMERIC_TYPES = ['number'];
+var NUMERIC_TYPES = ['byte', 'short', 'integer', 'int', 'long', 'bigint', 'float', 'double', 'half_float',
+  'scaled_float', 'decimal', 'unsigned_long', 'number'];
 
 function isNumericType(t) { return NUMERIC_TYPES.indexOf(String(t || '').toLowerCase()) >= 0; }
 
-// Number for a numeric cell, else null.
-function numericKey(v) {
-  return typeof v === 'number' && isFinite(v) ? v : null;
+// Integers beyond Number.MAX_SAFE_INTEGER arrive as decimal strings in the columns that
+// meta.integer_strings names; those columns are typed numeric so the strings are shown,
+// sorted and exported as exact integers.
+var INTEGER_RE = /^-?\d+$/;
+function isExactInteger(v, type) { return typeof v === 'string' && INTEGER_RE.test(v) && isNumericType(type); }
+// Number or BigInt for a numeric cell, else null. Relational operators compare the two exactly.
+function numericKey(v, type) {
+  if (typeof v === 'number') return isFinite(v) ? v : null;
+  return isExactInteger(v, type) ? BigInt(v) : null;
 }
 
-// A column whose values are all numbers is numeric.
-function columnTypes(columns, rows) {
-  return columns.map(function (_, i) {
+// Server types win; otherwise a column whose values are all numbers is numeric, as is a
+// column listed in `exact` (integer strings).
+function columnTypes(columns, rows, declared, exact) {
+  return columns.map(function (c, i) {
+    var t = declared && declared[i];
+    if (t) return String(t).toLowerCase();
+    if (exact && exact.indexOf(c) >= 0) return 'long';
     var seen = false;
     for (var r = 0; r < rows.length; r++) {
       var v = rows[r][i];
@@ -34,21 +45,57 @@ var TABLE_CELL_MAX = 40;
 
 function formatCell(v, type) {
   if (typeof v === 'number' && isNumericType(type)) return formatNumber(v);
+  if (isExactInteger(v, type)) return formatNumber(BigInt(v));
   return cellText(v, TABLE_CELL_MAX);
 }
 
-// JSON text for `values` under `names`, as JSON.stringify(obj, null, 2) would print it.
-// Undefined values are left out.
-function jsonObject(names, values, indent) {
+// JSON text for `values` under `names`, as JSON.stringify(obj, null, 2) would print it, but
+// with exact-integer strings written as number literals. Undefined values are left out.
+function jsonObject(names, values, types, indent) {
   var pad = indent || '';
   var lines = [];
   names.forEach(function (name, n) {
     var v = values[n];
     if (v === undefined) return;
-    var text = JSON.stringify(v, null, 2).replace(/\n/g, '\n' + pad + '  ');
+    var text = isExactInteger(v, types && types[n]) ? v : JSON.stringify(v, null, 2).replace(/\n/g, '\n' + pad + '  ');
     lines.push(pad + '  ' + JSON.stringify(name) + ': ' + text);
   });
   return lines.length ? '{\n' + lines.join(',\n') + '\n' + pad + '}' : '{}';
+}
+
+// Flattens object-valued columns one level into dotted columns (user -> user.id, user.geo);
+// arrays and deeper objects stay as JSON. Null when nothing flattens, a column mixes objects
+// with other values, names collide, or the result would exceed `maxColumns`.
+function flattenColumns(columns, rows, types, maxColumns) {
+  var plans = columns.map(function (_, i) {
+    var keys = [], seen = dict(), objects = 0;
+    for (var r = 0; r < rows.length; r++) {
+      var v = rows[r][i];
+      if (v === null || v === undefined) continue;
+      if (typeof v !== 'object' || Array.isArray(v)) return null;
+      objects++;
+      Object.keys(v).forEach(function (k) { if (!seen[k]) { seen[k] = true; keys.push(k); } });
+    }
+    return objects && keys.length ? keys : null;
+  });
+  if (!plans.some(Boolean)) return null;
+  var names = [], sources = [];
+  columns.forEach(function (c, i) {
+    if (plans[i]) plans[i].forEach(function (k) { names.push(c + '.' + k); sources.push({ index: i, key: k }); });
+    else { names.push(c); sources.push({ index: i }); }
+  });
+  if (names.length > maxColumns || new Set(names).size !== names.length) return null;
+  return {
+    columns: names,
+    rows: rows.map(function (r) {
+      return sources.map(function (s) {
+        var v = r[s.index];
+        if (s.key === undefined) return v;
+        return v && Object.prototype.hasOwnProperty.call(v, s.key) ? v[s.key] : null;
+      });
+    }),
+    types: sources.map(function (s) { return s.key === undefined && types ? types[s.index] : undefined; })
+  };
 }
 
 function newTableState() { return { sort: null, hidden: dict(), filters: dict(), stats: '' }; }
@@ -91,7 +138,7 @@ function buildTable(columns, rows, types, state, opts) {
     var keys = rows.map(function (r) {
       var v = r[col];
       if (v === null || v === undefined) return null;
-      var n = numericKey(v);
+      var n = numericKey(v, types[col]);
       return n !== null ? n : rawText(v);
     });
     var dir = state.sort.dir;
@@ -116,7 +163,7 @@ function buildTable(columns, rows, types, state, opts) {
     } else {
       var dtr = el('tr', null, 'detail'); var td = el('td');
       td.colSpan = builtFor.length + (lead ? 1 : 0);
-      td.appendChild(el('pre', jsonObject(columns, entry.row)));
+      td.appendChild(el('pre', jsonObject(columns, entry.row, types)));
       dtr.appendChild(td);
       entry.tr.parentNode.insertBefore(dtr, entry.tr.nextSibling);
       entry.detail = dtr;
@@ -230,7 +277,7 @@ function buildTable(columns, rows, types, state, opts) {
       draw();
       selectionChanged();
     },
-    shownColumns: function () { var v = visible(); return { indexes: v, names: v.map(function (i) { return columns[i]; }) }; },
+    shownColumns: function () { var v = visible(); return { indexes: v, names: v.map(function (i) { return columns[i]; }), types: v.map(function (i) { return types[i]; }) }; },
     shownRows: function () { return order().map(function (i) { return rows[i]; }); },
     selectedRows: function () { return order().map(function (i) { return rows[i]; }).filter(function (r) { return selected.has(r); }); }
   };
@@ -305,12 +352,14 @@ function fieldStats(rows, index, type) {
   order.sort(function (a, b) { return counts[b] - counts[a]; });
   var stats = { count: values.length, missing: values.length - present.length, distinct: order.length,
     top: order.slice(0, STATS_TOP_VALUES).map(function (k) { return { label: labels[k], count: counts[k] }; }) };
-  var nums = present.map(numericKey).filter(function (n) { return n !== null; });
+  var nums = present.map(function (v) { return numericKey(v, type); }).filter(function (n) { return n !== null; });
   if (nums.length && (isNumericType(type) || nums.length === present.length)) {
     var min = nums[0], max = nums[0];
     nums.forEach(function (n) { if (n < min) min = n; if (n > max) max = n; });
-    var sum = nums.reduce(function (a, n) { return a + n; }, 0);
-    stats.min = min; stats.max = max; stats.avg = sum / nums.length;
+    // Exact integers sum as BigInt; the average is a float either way.
+    var big = nums.some(function (n) { return typeof n === 'bigint'; }) && nums.every(function (n) { return typeof n === 'bigint' || Number.isInteger(n); });
+    var sum = big ? nums.reduce(function (a, n) { return a + BigInt(n); }, BigInt(0)) : nums.reduce(function (a, n) { return a + Number(n); }, 0);
+    stats.min = min; stats.max = max; stats.avg = Number(sum) / nums.length;
   }
   return stats;
 }
@@ -364,22 +413,23 @@ function statsPanel(columns, types, state, getRows) {
 }
 
 // CSV cells that start with a formula character (ASCII or full-width) are prefixed with ' so
-// spreadsheets show index data as text instead of evaluating it.
-function csvCell(v) {
+// spreadsheets show index data as text instead of evaluating it. Exact integers are numbers.
+function csvCell(v, type) {
   if (v === null || v === undefined) return '';
+  if (isExactInteger(v, type)) return v;
   var s = rawText(v);
   if (typeof v === 'string' && /^[=+\-@\t\r\uff1d\uff0b\uff0d\uff20]/.test(s)) s = "'" + s;
   return /[",\r\n]/.test(s) || s !== s.trim() ? '"' + s.replace(/"/g, '""') + '"' : s;
 }
-function toCsv(names, indexes, rows) {
+function toCsv(names, indexes, rows, types) {
   var lines = [names.map(function (n) { return csvCell(n); }).join(',')];
-  rows.forEach(function (r) { lines.push(indexes.map(function (i) { return csvCell(r[i]); }).join(',')); });
+  rows.forEach(function (r) { lines.push(indexes.map(function (i, n) { return csvCell(r[i], types && types[n]); }).join(',')); });
   return lines.join('\r\n') + '\r\n';
 }
-function toJsonRows(names, indexes, rows) {
+function toJsonRows(names, indexes, rows, types) {
   if (!rows.length) return '[]';
   return '[\n' + rows.map(function (r) {
-    return '  ' + jsonObject(names, indexes.map(function (i) { return r[i]; }), '  ');
+    return '  ' + jsonObject(names, indexes.map(function (i) { return r[i]; }), types, '  ');
   }).join(',\n') + '\n]';
 }
 
@@ -395,17 +445,17 @@ function exportControls(table, data) {
   function rowsOrSelected() { var s = table.selectedRows(); return s.length ? s : table.shownRows(); }
   items.push(withIcon(button('Copy CSV', function () {
     var cols = table.shownColumns(); var rows = rowsOrSelected();
-    copyText(toCsv(cols.names, cols.indexes, rows), 'CSV of ' + plural(rows.length, 'row'), status);
+    copyText(toCsv(cols.names, cols.indexes, rows, cols.types), 'CSV of ' + plural(rows.length, 'row'), status);
   }, 'copy-csv'), 'copy'));
   items.push(withIcon(button('Copy JSON', function () {
     var cols = table.shownColumns(); var rows = rowsOrSelected();
-    copyText(toJsonRows(cols.names, cols.indexes, rows), 'JSON of ' + plural(rows.length, 'row'), status);
+    copyText(toJsonRows(cols.names, cols.indexes, rows, cols.types), 'JSON of ' + plural(rows.length, 'row'), status);
   }, 'copy-json'), 'copy'));
   if (hostCapabilities.downloadFile) {
     // Sandboxed views cannot download directly; the host saves the file, usually after a prompt.
     items.push(withIcon(button('Download CSV', function () {
       var cols = table.shownColumns(); var rows = rowsOrSelected();
-      var resource = { uri: 'file:///' + csvFileName(data), mimeType: 'text/csv', text: toCsv(cols.names, cols.indexes, rows) };
+      var resource = { uri: 'file:///' + csvFileName(data), mimeType: 'text/csv', text: toCsv(cols.names, cols.indexes, rows, cols.types) };
       request('ui/download-file', { contents: [{ type: 'resource', resource: resource }] }).then(function (r) {
         status.textContent = r && r.isError ? 'Host did not download the file.' : 'Sent CSV of ' + plural(rows.length, 'row') + ' to the host to download.';
       }, function () { status.textContent = 'Host could not download the file.'; });
@@ -415,12 +465,14 @@ function exportControls(table, data) {
 }
 
 // Header stat for the row count: "rows: 6", or "3 of 6 rows match the filters" while chip filters
-// apply.
-function rowCountStat(total) {
+// apply. With `onPage` (search hits, whose paging label already counts them) it is empty until a
+// filter applies, and then counts hits on this page.
+function rowCountStat(total, onPage) {
   var node = el('span', null, 'stat rows-stat');
+  var noun = onPage ? 'hit' : 'row';
   var update = function (shown) {
-    if (shown === total) node.textContent = 'rows: ' + formatNumber(total);
-    else node.textContent = formatNumber(shown) + ' of ' + plural(total, 'row') + ' match the filters';
+    if (shown === total) node.textContent = onPage ? '' : 'rows: ' + formatNumber(total);
+    else node.textContent = formatNumber(shown) + ' of ' + plural(total, noun) + (onPage ? ' on this page' : '') + ' match the filters';
   };
   update(total);
   return { node: node, update: update };
@@ -431,7 +483,8 @@ function buildDataSection(data, columns, rows, types, state, opts) {
   opts = opts || {};
   var section = { node: el('div') };
   // Drop filters for columns or values a refresh removed.
-  var groups = chipColumns(columns, rows, opts.chipExclude);
+  var groups = chipColumns(columns, rows, (opts.chipExclude || []).concat(opts.chipSkipNumeric
+    ? columns.filter(function (_, i) { return isNumericType(types[i]); }) : []));
   Object.keys(state.filters).forEach(function (name) {
     var g = groups.filter(function (x) { return x.name === name; })[0];
     if (!g || g.keys.indexOf(state.filters[name]) < 0) delete state.filters[name];
@@ -461,11 +514,13 @@ function buildDataSection(data, columns, rows, types, state, opts) {
     };
   });
   section.table = table;
+  section.filtered = function () { return filtered(); };
   function apply() {
     var current = filtered();
     table.setRows(current);
     stats.refresh();
     if (opts.rowsStat) opts.rowsStat.update(current.length);
+    if (opts.onRows) opts.onRows(current);
   }
   section.chips = groups.length ? buildChips(groups, state.filters, function () { if (section.ready) apply(); }) : null;
   // Toolbar: status messages, then the column picker, stats and the overflow menu on the right.

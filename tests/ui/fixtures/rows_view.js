@@ -7,7 +7,7 @@ var rowsState = newTableState();
 
 function renderRows(data) {
   var m = data.meta || {};
-  var types = columnTypes(data.columns, data.rows);
+  var types = columnTypes(data.columns, data.rows, m.column_types, m.integer_strings);
   var rowsStat = rowCountStat(data.rows.length);
   app.appendChild(header(data, m.title || 'Rows', [rowsStat.node]));
   var trunc = truncationNotice(data);

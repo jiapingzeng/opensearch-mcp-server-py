@@ -85,16 +85,28 @@ async def execute_tool(
 
         tool = enabled_tools[found_tool_key]
         from tools.tool_params import validate_args_for_mode
-        from tools.ui_resources import is_view_bound, view_structured_content
+        from tools.ui_resources import (
+            is_view_bound,
+            split_presentation_args,
+            takes_presentation_args,
+            takes_suggestions,
+            view_structured_content,
+        )
 
         view = view and is_view_bound(tool)
+        presentation: dict = {}
+        if view and takes_presentation_args(tool):
+            arguments, presentation = split_presentation_args(arguments, takes_suggestions(tool))
+
         parsed = validate_args_for_mode(arguments, tool['args_model'])
 
         def finish(items: list, error: bool) -> CallToolResult:
             result = _build_call_tool_result(items, error)
             if not view:
                 return result
-            structured = view_structured_content(found_tool_key, tool, name, items, parsed, error)
+            structured = view_structured_content(
+                found_tool_key, tool, name, items, parsed, presentation, error
+            )
             return result.model_copy(update={'structured_content': structured})
 
         # Reject tools OpenSearch Serverless cannot serve when this call resolves to

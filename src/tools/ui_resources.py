@@ -1,19 +1,25 @@
 # Copyright OpenSearch Contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""MCP Apps (io.modelcontextprotocol/ui) view resources and structured result payloads."""
+"""MCP Apps (io.modelcontextprotocol/ui) views and structured result payloads."""
 
+import copy
 import json
 import logging
 import os
+import re
+import unicodedata
 from functools import lru_cache
 from importlib import resources
 from typing import Any
+from urllib.parse import quote, urlsplit, urlunsplit
 
 
 logger = logging.getLogger(__name__)
 
 APPS_ENABLED_ENV = 'OPENSEARCH_MCP_APPS_ENABLED'
+DASHBOARDS_URL_ENV = 'OPENSEARCH_DASHBOARDS_URL'
+RESULTS_VIEW_URI = 'ui://opensearch/results'
 STRUCTURED_CONTENT_VERSION = 1
 STRUCTURED_CONTENT_MAX_BYTES = 1024 * 1024
 STRUCTURED_CONTENT_MAX_ROWS = 500
@@ -26,9 +32,71 @@ OMITTED_ERROR = 'error'
 # Never app-callable, even if a view were bound to them: they can reach any API path.
 ALWAYS_MODEL_ONLY_TOOLS = frozenset({'GenericOpenSearchApiTool'})
 
+# Kinds whose tools take the intent and suggestions presentation arguments.
+PRESENTATION_KINDS: frozenset[str] = frozenset({'search_hits', 'ppl_rows'})
+INTENT_MAX_CHARS = 2000
+SUGGESTIONS_MAX_ITEMS = 3
+SUGGESTION_MAX_CHARS = 120
+PRESENTATION_PROPERTIES: dict[str, Any] = {
+    'intent': {
+        'type': 'string',
+        'maxLength': INTENT_MAX_CHARS,
+        'description': 'Optional. Why this query is being run, in one or two sentences. Shown '
+        'above the result in hosts that render MCP Apps views. Does not change the query.',
+    },
+    'suggestions': {
+        'type': 'array',
+        'items': {'type': 'string', 'minLength': 1, 'maxLength': SUGGESTION_MAX_CHARS},
+        'maxItems': SUGGESTIONS_MAX_ITEMS,
+        'description': 'Optional. Up to 3 short next steps you plan to take after this '
+        'query, shown as buttons in the view; clicking one sends it as a user message.',
+    },
+}
+
+_SHARED_SCRIPTS = ['common.js']
+_TABLE_SCRIPTS = ['table.js']
 # View URI -> name, title, description, scripts and clipboard. Static per build: hosts may
 # prefetch and cache these, so no per-request data.
-UI_RESOURCES: dict[str, dict[str, Any]] = {}
+UI_RESOURCES: dict[str, dict[str, Any]] = {
+    RESULTS_VIEW_URI: {
+        'name': 'opensearch-results',
+        'title': 'OpenSearch results',
+        'description': 'Table, charts and JSON view for OpenSearch search hits and PPL rows.',
+        'scripts': _SHARED_SCRIPTS + _TABLE_SCRIPTS + ['charts.js', 'results.js'],
+        'clipboard': True,
+    },
+}
+
+# View URI -> sentence appended to a bound tool's description for a client known to render views.
+VIEW_NOTES: dict[str, str] = {
+    RESULTS_VIEW_URI: 'The user also sees the results in an interactive view with a table, '
+    'chart and paging.',
+}
+# Appended to a present tool's description for a client known to render views.
+PRESENT_VIEW_NOTE = 'The details are in the view, so do not repeat them.'
+
+
+def _append_sentence(description: str, sentence: str) -> str:
+    stripped = description.rstrip()
+    separator = ' ' if stripped.endswith(('.', '?', '!', ':')) else '. '
+    return f'{stripped}{separator}{sentence}'
+
+
+def view_description(tool_info: dict, known: bool) -> str:
+    """Return the description listed when Apps apply; known is True when the client renders views.
+
+    Descriptions customized through tool configuration are returned unchanged.
+    """
+    description = tool_info['description']
+    if tool_info.get('description_customized') or not is_view_bound(tool_info):
+        return description
+    if not known:
+        return description
+    if tool_info.get('ui_present'):
+        return _append_sentence(description, PRESENT_VIEW_NOTE)
+    if tool_info.get('ui_resource_uri') in VIEW_NOTES:
+        description = _append_sentence(description, VIEW_NOTES[tool_info['ui_resource_uri']])
+    return description
 
 
 def resource_meta(uri: str) -> dict:
@@ -42,6 +110,49 @@ def resource_meta(uri: str) -> dict:
 def apps_enabled() -> bool:
     """Return True when OPENSEARCH_MCP_APPS_ENABLED is set to true."""
     return os.getenv(APPS_ENABLED_ENV, '').strip().lower() == 'true'
+
+
+# A DNS name or IPv4 address (underscores allowed for container names), or a bracketed IPv6.
+_HOST_RE = re.compile(
+    r'^(?:[A-Za-z0-9_](?:[A-Za-z0-9_-]*[A-Za-z0-9_])?(?:\.|$))+$|^\[[0-9A-Fa-f:.]+\]$'
+)
+# RFC 3986 path characters, without the quote that would end an attribute or rison string.
+_PATH_RE = re.compile(r'^[A-Za-z0-9\-._~!$&()*+,=:@/%]*$')
+
+
+def _url_error(raw: str) -> ValueError:
+    return ValueError(
+        f'{DASHBOARDS_URL_ENV} must be an http(s) URL with a valid host and port and no '
+        f'credentials, query, fragment or spaces, such as https://dashboards.example.com; '
+        f'got {raw!r}.'
+    )
+
+
+def dashboards_base_url() -> str | None:
+    """Return OPENSEARCH_DASHBOARDS_URL without a trailing slash, or None when unset."""
+    raw = os.getenv(DASHBOARDS_URL_ENV, '').strip()
+    if not raw:
+        return None
+    parsed = urlsplit(raw)
+    host = parsed.netloc.rsplit(':', 1)[0] if not parsed.netloc.endswith(']') else parsed.netloc
+    try:
+        port = parsed.port
+    except ValueError:
+        raise _url_error(raw) from None
+    if (
+        parsed.scheme not in ('http', 'https')
+        or not parsed.hostname
+        or '@' in parsed.netloc
+        or '?' in raw
+        or '#' in raw
+        or any(ch.isspace() or ord(ch) < 0x20 for ch in raw)
+        or not _HOST_RE.match(host)
+        or (':' in parsed.netloc.rsplit(']', 1)[-1] and port is None)
+        or port == 0
+        or not _PATH_RE.match(parsed.path)
+    ):
+        raise _url_error(raw)
+    return urlunsplit((parsed.scheme, parsed.netloc, parsed.path.rstrip('/'), '', ''))
 
 
 @lru_cache(maxsize=None)
@@ -96,6 +207,239 @@ def tool_ui_meta(tool_key: str, tool_info: dict) -> dict:
     return ui
 
 
+def takes_presentation_args(tool_info: dict) -> bool:
+    """Return True when the tool's view shows intent and suggestions."""
+    return is_view_bound(tool_info) and tool_info.get('ui_kind') in PRESENTATION_KINDS
+
+
+def takes_suggestions(tool_info: dict) -> bool:
+    """Return True when the tool's view also shows suggestions."""
+    return tool_info.get('ui_kind') in PRESENTATION_KINDS
+
+
+def view_input_schema(input_schema: dict, suggestions: bool = True) -> dict:
+    """Return the input schema with the optional view presentation arguments added."""
+    schema = copy.deepcopy(input_schema)
+    props = copy.deepcopy(PRESENTATION_PROPERTIES)
+    if not suggestions:
+        props.pop('suggestions')
+    schema.setdefault('properties', {}).update(props)
+    return schema
+
+
+# The RGI subdivision flags (England, Scotland, Wales): black flag, tag letters, cancel tag.
+_SUBDIVISION_FLAGS = re.compile(
+    '|'.join(
+        '\U0001f3f4' + ''.join(chr(0xE0000 + ord(c)) for c in code) + '\U000e007f'
+        for code in ('gbeng', 'gbsct', 'gbwls')
+    )
+)
+_ZWJ, _ZWNJ = '\u200d', '\u200c'
+_VS15, _VS16 = '\ufe0e', '\ufe0f'
+_KEYCAP_BASES, _KEYCAP = '0123456789#*', '\u20e3'
+# Scripts with a virama whose Unicode name is two words; the rest are one word.
+_TWO_WORD_VIRAMA_SCRIPTS = frozenset(
+    {
+        'DIVES AKURU',
+        'GUNJALA GONDI',
+        'MASARAM GONDI',
+        'MEETEI MAYEK',
+        'SYLOTI NAGRI',
+        'TAI THAM',
+        'ZANABAZAR SQUARE',
+    }
+)
+# Default_Ignorable_Code_Point (Unicode 17, including unassigned code points) except ZWNJ, ZWJ,
+# VS15 and VS16, which _has_control_chars allows only in context.
+_INVISIBLE = re.compile(
+    '[\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b\u200e\u200f\u202a-\u202e'
+    '\u2060-\u206f\u3164\ufe00-\ufe0d\ufeff\uffa0\ufff0-\ufff8\U0001bca0-\U0001bca3'
+    '\U0001d173-\U0001d17a\U000e0000-\U000e0fff]'
+)
+# Extended_Pictographic (Unicode 17, including reserved emoji ranges), the set JavaScript's
+# \p{Extended_Pictographic} matches, so the server and the views agree on emoji.
+_EXTENDED_PICTOGRAPHIC = re.compile(
+    '[\u00a9\u00ae\u203c\u2049\u2122\u2139\u2194-\u2199\u21a9\u21aa\u231a\u231b\u2328\u23cf'
+    '\u23e9-\u23f3\u23f8-\u23fa\u24c2\u25aa\u25ab\u25b6\u25c0\u25fb-\u25fe\u2600-\u2604\u260e'
+    '\u2611\u2614\u2615\u2618\u261d\u2620\u2622\u2623\u2626\u262a\u262e\u262f\u2638-\u263a\u2640'
+    '\u2642\u2648-\u2653\u265f\u2660\u2663\u2665\u2666\u2668\u267b\u267e\u267f\u2692-\u2697\u2699'
+    '\u269b\u269c\u26a0\u26a1\u26a7\u26aa\u26ab\u26b0\u26b1\u26bd\u26be\u26c4\u26c5\u26c8'
+    '\u26ce\u26cf\u26d1\u26d3\u26d4\u26e9\u26ea\u26f0-\u26f5\u26f7-\u26fa\u26fd\u2702\u2705'
+    '\u2708-\u270d\u270f\u2712\u2714\u2716\u271d\u2721\u2728\u2733\u2734\u2744\u2747\u274c\u274e'
+    '\u2753-\u2755\u2757\u2763\u2764\u2795-\u2797\u27a1\u27b0\u27bf\u2934\u2935\u2b05-\u2b07'
+    '\u2b1b\u2b1c\u2b50\u2b55\u3030\u303d\u3297\u3299\U0001f004\U0001f02c-\U0001f02f'
+    '\U0001f094-\U0001f09f\U0001f0af\U0001f0b0\U0001f0c0\U0001f0cf\U0001f0d0\U0001f0f6-\U0001f0ff'
+    '\U0001f170\U0001f171\U0001f17e\U0001f17f\U0001f18e\U0001f191-\U0001f19a\U0001f1ae-\U0001f1e5'
+    '\U0001f201-\U0001f20f\U0001f21a\U0001f22f\U0001f232-\U0001f23a\U0001f23c-\U0001f23f'
+    '\U0001f249-\U0001f25f\U0001f266-\U0001f321\U0001f324-\U0001f393\U0001f396\U0001f397'
+    '\U0001f399-\U0001f39b\U0001f39e-\U0001f3f0\U0001f3f3-\U0001f3f5\U0001f3f7-\U0001f3fa'
+    '\U0001f400-\U0001f4fd\U0001f4ff-\U0001f53d\U0001f549-\U0001f54e\U0001f550-\U0001f567'
+    '\U0001f56f\U0001f570\U0001f573-\U0001f57a\U0001f587\U0001f58a-\U0001f58d\U0001f590'
+    '\U0001f595\U0001f596\U0001f5a4\U0001f5a5\U0001f5a8\U0001f5b1\U0001f5b2\U0001f5bc'
+    '\U0001f5c2-\U0001f5c4\U0001f5d1-\U0001f5d3\U0001f5dc-\U0001f5de\U0001f5e1\U0001f5e3\U0001f5e8'
+    '\U0001f5ef\U0001f5f3\U0001f5fa-\U0001f64f\U0001f680-\U0001f6c5\U0001f6cb-\U0001f6d2'
+    '\U0001f6d5-\U0001f6e5\U0001f6e9\U0001f6eb-\U0001f6f0\U0001f6f3-\U0001f6ff'
+    '\U0001f7da-\U0001f7ff\U0001f80c-\U0001f80f\U0001f848-\U0001f84f\U0001f85a-\U0001f85f'
+    '\U0001f888-\U0001f88f\U0001f8ae\U0001f8af\U0001f8bc-\U0001f8bf\U0001f8c2-\U0001f8cf'
+    '\U0001f8d9-\U0001f8ff\U0001f90c-\U0001f93a\U0001f93c-\U0001f945\U0001f947-\U0001f9ff'
+    '\U0001fa58-\U0001fa5f\U0001fa6e-\U0001faff\U0001fc00-\U0001fffd]'
+)
+
+
+def _is_pictographic(ch: str) -> bool:
+    return _EXTENDED_PICTOGRAPHIC.match(ch) is not None
+
+
+def _is_emoji_joiner(text: str, i: int) -> bool:
+    # A ZWJ joins two pictographs; the left one may carry VS16 or a skin-tone modifier.
+    before = i - 1
+    if before > 0 and (text[before] == _VS16 or '\U0001f3fb' <= text[before] <= '\U0001f3ff'):
+        before -= 1
+    return (
+        before >= 0
+        and i + 1 < len(text)
+        and _is_pictographic(text[before])
+        and _is_pictographic(text[i + 1])
+    )
+
+
+def _virama_script(ch: str) -> str:
+    # The script a virama belongs to, read from the start of its Unicode name.
+    words = unicodedata.name(ch).split()
+    two = ' '.join(words[:2])
+    return two if two in _TWO_WORD_VIRAMA_SCRIPTS else words[0]
+
+
+def _is_virama_joiner(text: str, i: int) -> bool:
+    # A ZWJ or ZWNJ right after a virama (combining class 9), before a letter of its script.
+    if i == 0 or i + 1 >= len(text) or unicodedata.combining(text[i - 1]) != 9:
+        return False
+    letter = text[i + 1]
+    return unicodedata.category(letter).startswith('L') and unicodedata.name(
+        letter, ''
+    ).startswith(_virama_script(text[i - 1]) + ' ')
+
+
+def _is_keycap_selector(text: str, i: int) -> bool:
+    return i > 0 and text[i - 1] in _KEYCAP_BASES and text[i + 1 : i + 2] == _KEYCAP
+
+
+def _has_control_chars(text: str, allowed: str = '') -> bool:
+    # Rejects control, format (bidi, zero-width, tags) and invisible characters. Allowed:
+    # a ZWJ between pictographs, a ZWJ or ZWNJ in an Indic conjunct, VS15/VS16 right after
+    # a pictograph, VS16 in a keycap, and the three subdivision flags.
+    text = _SUBDIVISION_FLAGS.sub('\U0001f3f4', text)
+    if _INVISIBLE.search(text):
+        return True
+    for i, ch in enumerate(text):
+        if ch in allowed:
+            continue
+        if ch == _ZWJ:
+            if not (_is_emoji_joiner(text, i) or _is_virama_joiner(text, i)):
+                return True
+        elif ch == _ZWNJ:
+            if not _is_virama_joiner(text, i):
+                return True
+        elif ch in (_VS15, _VS16):
+            if not (
+                (i > 0 and _is_pictographic(text[i - 1]))
+                or (ch == _VS16 and _is_keycap_selector(text, i))
+            ):
+                return True
+        elif unicodedata.category(ch) in ('Cc', 'Cf'):
+            return True
+    return False
+
+
+def split_presentation_args(
+    arguments: dict, suggestions_allowed: bool = True
+) -> tuple[dict, dict]:
+    """Remove and validate intent/suggestions; return (tool arguments, presentation).
+
+    Without `suggestions_allowed`, only intent is taken; a suggestions argument is left for the
+    tool's own argument model, which ignores it.
+    """
+    args = dict(arguments)
+    presentation: dict[str, Any] = {}
+    intent = args.pop('intent', None)
+    suggestions = args.pop('suggestions', None) if suggestions_allowed else None
+    if intent is not None:
+        if (
+            not isinstance(intent, str)
+            or len(intent) > INTENT_MAX_CHARS
+            or _has_control_chars(intent, allowed='\n\t')
+        ):
+            raise ValueError(
+                f"'intent' must be a string of at most {INTENT_MAX_CHARS} characters with no "
+                'control characters, bidi controls or invisible characters; newlines, tabs and '
+                'emoji are fine.'
+            )
+        if intent.strip():
+            presentation['intent'] = intent
+    if suggestions is not None:
+        valid = (
+            isinstance(suggestions, list)
+            and len(suggestions) <= SUGGESTIONS_MAX_ITEMS
+            and all(
+                isinstance(s, str)
+                and 0 < len(s.strip())
+                and len(s) <= SUGGESTION_MAX_CHARS
+                and not _has_control_chars(s)
+                for s in suggestions
+            )
+        )
+        if not valid:
+            raise ValueError(
+                f"'suggestions' must be a list of at most {SUGGESTIONS_MAX_ITEMS} non-empty "
+                f'strings of at most {SUGGESTION_MAX_CHARS} characters each, with no control '
+                'characters, bidi controls or invisible characters.'
+            )
+        if suggestions:
+            presentation['suggestions'] = suggestions
+    return args, presentation
+
+
+def _rison_string(value: str) -> str:
+    return "'" + value.replace('!', '!!').replace("'", "!'") + "'"
+
+
+def discover_ppl_url(ppl_query: str) -> str | None:
+    """Build an OpenSearch Dashboards Discover link that opens the PPL query on its source index."""
+    base = dashboards_base_url()
+    if not base:
+        return None
+    from mcp_server_opensearch.global_state import get_mode
+
+    # One Dashboards URL cannot address every cluster in multi mode.
+    if get_mode() != 'single':
+        return None
+    match = re.search(r'\bsource\s*=\s*([^\s|]+)', ppl_query or '', re.IGNORECASE)
+    if not match:
+        return None
+    index = match.group(1).replace('`', '')
+    if not index:
+        return None
+    dataset = f'(id:{_rison_string("::" + index)},title:{_rison_string(index)},type:INDEXES)'
+    state = (
+        f'(filters:!(),query:(dataset:{dataset},language:PPL,query:{_rison_string(ppl_query)}))'
+    )
+    encoded = quote(state, safe="!'(),:*-._~")
+    parts = urlsplit(base)
+    path = parts.path + '/app/data-explorer/discover'
+    return urlunsplit((parts.scheme, parts.netloc, path, '', f'?_q={encoded}'))
+
+
+def _structured(kind: str, cluster: str, columns: list, rows: list, meta: dict) -> dict:
+    return {
+        'kind': kind,
+        'version': STRUCTURED_CONTENT_VERSION,
+        'cluster': cluster or '',
+        'columns': columns,
+        'rows': rows,
+        'meta': meta,
+    }
+
+
 def omitted_marker(kind: str, reason: str, size: int | None = None) -> dict:
     """Return the small payload that tells the view why the full result is not included."""
     marker: dict[str, Any] = {
@@ -108,8 +452,371 @@ def omitted_marker(kind: str, reason: str, size: int | None = None) -> dict:
     return marker
 
 
+# Largest integer a JSON number keeps exactly in a JavaScript view (Number.MAX_SAFE_INTEGER).
+MAX_SAFE_INTEGER = 2**53 - 1
+
+
+def _exact_integers(value: Any, path: str, paths: list[str]) -> Any:
+    """Return value with unsafe integers as decimal strings, adding each one's dotted path."""
+    if isinstance(value, int) and not isinstance(value, bool):
+        if abs(value) > MAX_SAFE_INTEGER:
+            if path not in paths:
+                paths.append(path)
+            return str(value)
+        return value
+    if isinstance(value, dict):
+        return {k: _exact_integers(v, f'{path}.{k}', paths) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_exact_integers(v, path, paths) for v in value]
+    return value
+
+
+def _exact_rows(columns: list, rows: list) -> tuple[list, list[str]]:
+    """Encode unsafe integers in rows; return the rows and the column paths that hold them."""
+    paths: list[str] = []
+    out = []
+    for row in rows:
+        if isinstance(row, list):
+            tail = row[len(columns) :]
+            row = [_exact_integers(v, str(c), paths) for c, v in zip(columns, row)] + tail
+        out.append(row)
+    return out, paths
+
+
+def _with_exact_integers(table: dict) -> dict:
+    rows, paths = _exact_rows(table['columns'], table['rows'])
+    table['rows'] = rows
+    if paths:
+        table['integer_strings'] = paths
+    return table
+
+
+# Bucket fields that are not columns of their own (key is placed first).
+_BUCKET_KEYS = ('key', 'key_as_string')
+_AGG_NESTING = ('aggs', 'aggregations')
+
+
+def _sub_column(out: dict, prefix: str, name: str, suffixes: list[str] | None) -> str:
+    """Column base for sub-aggregation `name`, with an agg: prefix when needed.
+
+    The prefix keeps names that look like response metadata (meta, *_as_string) and names
+    that would overwrite an existing column. `suffixes` are the metric's column suffixes;
+    None for a single-bucket aggregation, whose columns start with the base and a dot.
+    """
+    base = prefix + name
+    if suffixes is None:
+        taken = any(c.startswith(base + '.') for c in out)
+    else:
+        taken = any(base + s in out for s in suffixes)
+    if name == 'meta' or name.endswith('_as_string') or taken:
+        return f'{prefix}agg:{name}'
+    return base
+
+
+def _agg_types(query_dsl: Any) -> dict[tuple, str]:
+    """Map each aggregation path in the request body to its type, such as ('a', 'b') -> 'terms'."""
+    if isinstance(query_dsl, str):
+        try:
+            query_dsl = json.loads(query_dsl)
+        except ValueError:
+            return {}
+    types: dict[tuple, str] = {}
+
+    def walk(aggs: Any, prefix: tuple) -> None:
+        if not isinstance(aggs, dict):
+            return
+        for name, spec in aggs.items():
+            if not isinstance(spec, dict):
+                continue
+            kinds = [k for k in spec if k not in _AGG_NESTING and k != 'meta']
+            types[prefix + (name,)] = kinds[0] if kinds else 'unknown'
+            for key in _AGG_NESTING:
+                walk(spec.get(key), prefix + (name,))
+
+    if isinstance(query_dsl, dict):
+        for key in _AGG_NESTING:
+            walk(query_dsl.get(key), ())
+    return types
+
+
+def _hit_rows(hits: list) -> tuple[list, list]:
+    columns = ['_index', '_id', '_score']
+    for hit in hits:
+        for key in (hit.get('_source') or {}) if isinstance(hit, dict) else ():
+            if key not in columns:
+                columns.append(key)
+    rows = []
+    for hit in hits:
+        if not isinstance(hit, dict):
+            continue
+        source = hit.get('_source') or {}
+        rows.append(
+            [hit.get(c) if c in ('_index', '_id', '_score') else source.get(c) for c in columns]
+        )
+    return columns, rows
+
+
+def _metric_cells(agg: dict, depth: int = 0) -> tuple[dict, bool]:
+    """Flatten a metric result to {suffix: scalar}; suffix '' is the single value.
+
+    Returns the cells and whether anything (a list field) was left out.
+    """
+    if 'value' in agg and not isinstance(agg['value'], (dict, list)):
+        single = {'': agg.get('value_as_string', agg['value'])}
+        if isinstance(agg.get('keys'), list):  # max_bucket, min_bucket
+            single['.keys'] = agg['keys']
+        return single, False
+    cells: dict[str, Any] = {}
+    partial = False
+    for k, v in agg.items():
+        if k == 'meta' or k.endswith('_as_string'):
+            continue
+        if k == 'values' and isinstance(v, dict):  # percentiles, percentile_ranks
+            cells.update({f'[{p}]': x for p, x in v.items() if not p.endswith('_as_string')})
+        elif k == 'values' and isinstance(v, list):  # keyed: false
+            for item in v:
+                if isinstance(item, dict) and 'key' in item:
+                    cells[f'[{item["key"]}]'] = item.get('value')
+                else:
+                    partial = True
+        elif isinstance(v, dict) and depth < 3:  # geo_bounds, extended_stats bounds
+            sub, sub_partial = _metric_cells(v, depth + 1)
+            cells.update({f'.{k}{s}': x for s, x in sub.items()})
+            partial = partial or sub_partial
+        elif isinstance(v, (dict, list)):
+            partial = True
+        else:
+            cells[f'.{k}'] = v
+    return cells, partial
+
+
+class _AggTables:
+    """Turns an aggregations response into view tables and notes for what it cannot show."""
+
+    def __init__(self, types: dict[tuple, str]):
+        self.types = types
+        self.tables: list[dict] = []
+        self.notes: list[str] = []
+        self.order: dict[tuple, int] = {}
+
+    def note(self, path: tuple, partly: bool = False) -> None:
+        label = ' > '.join(path)
+        kind = self.types.get(path, 'unknown')
+        shown = 'only partly' if partly else 'not'
+        text = f'aggregation {label} ({kind}) is {shown} shown; see the text result'
+        if text not in self.notes:
+            self.notes.append(text)
+
+    def table(self, path: tuple, columns: list, rows: list[dict]) -> None:
+        # Child tables from many parent buckets share one table per aggregation path.
+        if path not in self.order:
+            self.order[path] = len(self.tables)
+            self.tables.append({'name': ' > '.join(path), 'columns': [], 'rows': []})
+        t = self.tables[self.order[path]]
+        for c in columns:
+            if c not in t['columns']:
+                t['columns'].append(c)
+        t['rows'].extend(rows)
+
+    def cells(self, path: tuple, obj: dict, prefix: str, out: dict, children: list) -> None:
+        """Columns of one bucket (or single-bucket aggregation) and its sub-aggregations."""
+        for k, v in obj.items():
+            sub_path = path + (k,)
+            if k in _BUCKET_KEYS:
+                continue
+            if k == 'meta' and sub_path not in self.types:  # the aggregation's own metadata
+                continue
+            if k.endswith('_as_string') and not isinstance(v, dict):  # formatted copy
+                continue
+            if not isinstance(v, (dict, list)):
+                out[prefix + k] = v
+            elif isinstance(v, list):
+                self.note(path, partly=True)
+            elif 'buckets' in v:
+                children.append((sub_path, v))
+            elif isinstance(v.get('hits'), dict) and isinstance(v['hits'].get('hits'), list):
+                out[_sub_column(out, prefix, k, [''])] = [
+                    h.get('_source') for h in v['hits']['hits'] if isinstance(h, dict)
+                ]
+            elif 'doc_count' in v:
+                self.cells(sub_path, v, f'{_sub_column(out, prefix, k, None)}.', out, children)
+            else:
+                metric, partial = _metric_cells(v)
+                if not metric:
+                    self.note(sub_path)
+                elif partial:
+                    self.note(sub_path, partly=True)
+                base = _sub_column(out, prefix, k, list(metric))
+                out.update({f'{base}{s}': x for s, x in metric.items()})
+
+    def buckets(self, path: tuple, buckets: list, parent: dict) -> None:
+        rows: list[dict] = []
+        columns = list(parent)
+        children: list = []
+        for bucket in buckets:
+            if not isinstance(bucket, dict):
+                continue
+            row = dict(parent)
+            key = bucket.get('key_as_string', bucket.get('key'))
+            if isinstance(key, dict):  # composite: one column per source
+                for part, value in key.items():
+                    row[part if part not in row else f'key.{part}'] = value
+            else:
+                row['key'] = key
+            own: list = []
+            self.cells(path, bucket, '', row, own)
+            for sub_path, sub in own:
+                sub_parent = dict(parent)
+                if isinstance(key, dict):
+                    sub_parent.update({f'{path[-1]}.{p}': v for p, v in key.items()})
+                else:
+                    name = path[-1] if path[-1] not in sub_parent else ' > '.join(path)
+                    sub_parent[name] = key
+                children.append((sub_path, sub, sub_parent))
+            for c in row:
+                if c not in columns:
+                    columns.append(c)
+            rows.append(row)
+        self.table(path, columns, rows)
+        for sub_path, sub, sub_parent in children:
+            self.agg(sub_path, sub, sub_parent)
+
+    def agg(self, path: tuple, agg: Any, parent: dict) -> None:
+        if not isinstance(agg, dict):
+            self.note(path)
+            return
+        buckets = agg.get('buckets')
+        if isinstance(buckets, dict):  # keyed filters and ranges
+            buckets = [{'key': k, **v} for k, v in buckets.items() if isinstance(v, dict)]
+        if isinstance(buckets, list):
+            self.buckets(path, buckets, parent)
+            return
+        hits = agg.get('hits')
+        if isinstance(hits, dict) and isinstance(hits.get('hits'), list):  # top_hits
+            columns, rows = _hit_rows(hits['hits'])
+            self.table(
+                path, list(parent) + columns, [{**parent, **dict(zip(columns, r))} for r in rows]
+            )
+            return
+        if 'doc_count' in agg:  # single bucket: filter, nested, global, missing, ...
+            row = dict(parent)
+            children: list = []
+            self.cells(path, agg, '', row, children)
+            self.table(path, list(row), [row])
+            for sub_path, sub in children:
+                self.agg(sub_path, sub, dict(parent))
+            return
+        metric, partial = _metric_cells(agg)
+        if not metric:
+            self.note(path)
+            return
+        if partial:
+            self.note(path, partly=True)
+        if not parent and all(s.startswith('[') for s in metric):  # percentiles: a row each
+            rows = [{'key': s[1:-1], 'value': v} for s, v in metric.items()]
+            self.table(path, ['key', 'value'], rows)
+            return
+        row = dict(parent)
+        row.update({(s.lstrip('.') or 'value'): v for s, v in metric.items()})
+        self.table(path, list(row), [row])
+
+    def result(self) -> tuple[list[dict], list[str]]:
+        tables = []
+        for t in self.tables:
+            rows = [[r.get(c) for c in t['columns']] for r in t['rows']]
+            tables.append(_with_exact_integers({**t, 'rows': rows}))
+        return tables, self.notes
+
+
+def _agg_tables(aggregations: dict, query_dsl: Any = None) -> tuple[list[dict], list[str]]:
+    """Return one table per aggregation path and notes for aggregations left out.
+
+    Sub-bucket tables carry their parent bucket keys as leading columns.
+    """
+    builder = _AggTables(_agg_types(query_dsl))
+    for name, agg in (aggregations or {}).items():
+        builder.agg((name,), agg, {})
+    return builder.result()
+
+
+def _query_from(query_dsl: Any) -> int:
+    if isinstance(query_dsl, str):
+        try:
+            query_dsl = json.loads(query_dsl)
+        except ValueError:
+            return 0
+    value = query_dsl.get('from') if isinstance(query_dsl, dict) else None
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
+
+
+def search_hits_payload(
+    response: Any, cluster: str, index: str, query_dsl: Any = None
+) -> dict | None:
+    """Normalize an OpenSearch search response into the search_hits view shape."""
+    if not isinstance(response, dict) or not isinstance(response.get('hits'), dict):
+        return None
+    hits = response['hits'].get('hits') or []
+    columns, rows = _hit_rows(hits)
+    rows, exact = _exact_rows(columns, rows)
+    total = response['hits'].get('total')
+    meta = {
+        'index': index,
+        'total': total.get('value') if isinstance(total, dict) else total,
+        'total_relation': total.get('relation') if isinstance(total, dict) else None,
+        'took': response.get('took'),
+        'timed_out': response.get('timed_out'),
+        '_shards': response.get('_shards'),
+        'from': _query_from(query_dsl),
+    }
+    if exact:
+        meta['integer_strings'] = exact
+    if response.get('aggregations'):
+        tables, notes = _agg_tables(response['aggregations'], query_dsl)
+        if tables:
+            meta['aggregations'] = tables
+        if notes:
+            meta['aggregation_notes'] = notes
+    # Discover cannot take query DSL, so the link opens the index without the query.
+    link = discover_ppl_url(f'source = {index}')
+    if link:
+        meta['dashboards_url'] = link
+    return _structured('search_hits', cluster, columns, rows, meta)
+
+
+def ppl_rows_payload(response: Any, cluster: str, query: str) -> dict | None:
+    """Normalize a PPL jdbc response into the ppl_rows view shape."""
+    if not isinstance(response, dict) or 'datarows' not in response:
+        return None
+    schema = response.get('schema') or []
+    columns = [c.get('name') for c in schema]
+    rows, exact = _exact_rows(columns, response.get('datarows') or [])
+    meta = {
+        'query': query,
+        'total': response.get('total'),
+        'size': response.get('size'),
+        'column_types': [c.get('type') for c in schema],
+    }
+    if exact:
+        meta['integer_strings'] = exact
+    link = discover_ppl_url(query)
+    if link:
+        meta['dashboards_url'] = link
+    return _structured('ppl_rows', cluster, columns, rows, meta)
+
+
+def _cluster(args: Any) -> str:
+    return getattr(args, 'opensearch_cluster_name', '') or ''
+
+
 # Builder kind -> builder(raw tool response, parsed tool args) returning a payload or None.
-VIEW_BUILDERS: dict[str, Any] = {}
+VIEW_BUILDERS: dict[str, Any] = {
+    'search_hits': lambda raw, args: search_hits_payload(
+        raw, _cluster(args), getattr(args, 'index', ''), getattr(args, 'query_dsl', None)
+    ),
+    'ppl_rows': lambda raw, args: ppl_rows_payload(
+        raw, _cluster(args), getattr(args, 'query', '')
+    ),
+}
 
 
 def _serialized_size(payload: Any) -> int:
@@ -134,7 +841,9 @@ def _cap_table(columns: list, rows: list) -> tuple[list, list, bool]:
 
 def _too_large(payload: dict, size: int) -> dict:
     logger.info(f'Omitting structuredContent: {size} bytes exceeds cap')
-    extra = {k: payload[k] for k in ('tool', 'refreshable') if k in payload}
+    extra = {
+        k: payload[k] for k in ('tool', 'refreshable', 'intent', 'suggestions') if k in payload
+    }
     return {**omitted_marker(payload.get('kind', ''), OMITTED_TOO_LARGE, size), **extra}
 
 
@@ -195,6 +904,7 @@ def finalize_view_payload(
     structured: dict | None,
     kind: str,
     tool_name: str,
+    presentation: dict,
     is_error: bool,
     refreshable: bool = False,
 ) -> dict:
@@ -208,6 +918,7 @@ def finalize_view_payload(
     payload['tool'] = tool_name
     if refreshable:
         payload['refreshable'] = True
+    payload.update(presentation)
     return cap_structured_content(payload)
 
 
@@ -217,6 +928,7 @@ def view_structured_content(
     tool_name: str,
     items: list,
     args: Any,
+    presentation: dict,
     is_error: bool,
 ) -> dict:
     """Build the structuredContent for a view-bound tool from its raw response.
@@ -235,7 +947,13 @@ def view_structured_content(
             logger.warning(f'Could not build the {kind} view payload: {type(e).__name__}: {e}')
             structured = None
     try:
-        return finalize_view_payload(structured, kind, tool_name, is_error, refreshable)
+        return finalize_view_payload(
+            structured, kind, tool_name, presentation, is_error, refreshable
+        )
     except Exception as e:
         logger.warning(f'Could not finalize the {kind} view payload: {type(e).__name__}: {e}')
-        return {**omitted_marker(kind, OMITTED_UNSUPPORTED_FORMAT), 'tool': tool_name}
+        return {
+            **omitted_marker(kind, OMITTED_UNSUPPORTED_FORMAT),
+            'tool': tool_name,
+            **presentation,
+        }

@@ -9,14 +9,14 @@ const { test, describe } = require('node:test');
 const assert = require('node:assert/strict');
 const { VIEWS, TEST_VIEWS, read, assemble, flush, plain, load, openView, copied, headerNames, columnCells, ERRORS } = require('./helpers');
 
-const INPUT = { opensearch_cluster_name: 'c1', index: 'logs' };
+const INPUT = { opensearch_cluster_name: 'c1', index: 'logs', intent: 'Why.', suggestions: ['Next step'] };
 function rowsResult(extra = {}) {
   return {
     content: [{ type: 'text', text: 'rows' }],
     structuredContent: {
       kind: 'test_rows', version: 1, cluster: 'c1', tool: 'RowsTool', refreshable: true,
       columns: ['_index', '_id', 'service'], rows: [['logs', 'd1', 'checkout'], ['logs', 'd2', 'search']],
-      meta: {}, ...extra,
+      meta: {}, intent: 'Why.', suggestions: ['Next step'], ...extra,
     },
   };
 }
@@ -53,6 +53,12 @@ describe('pure functions', () => {
     assert.equal(w.csvCell('a\uff1d'), 'a\uff1d');
   });
 
+  test('a digit string in a non-numeric column stays text', () => {
+    assert.equal(w.formatCell('9007199254740993', 'string'), '9007199254740993');
+    assert.equal(w.csvCell('-5', 'keyword'), "'-5");
+    assert.equal(w.csvCell('-5', 'long'), '-5');
+  });
+
   test('valueKey keeps types and full values apart', () => {
     assert.notEqual(w.valueKey(1), w.valueKey('1'));
     assert.notEqual(w.valueKey(null), w.valueKey('null'));
@@ -77,6 +83,10 @@ describe('pure functions', () => {
     const four = Array.from({ length: 6 }, () => ['a', 'b', 'c', 'd']);
     four[0] = ['z', 'y', 'x', 'w'];
     assert.equal(w.chipColumns(['p', 'q', 'r', 's'], four).length, 3);
+  });
+
+  test('columnTypes reads declared types and falls back to string', () => {
+    assert.deepEqual(plain(w.columnTypes(['a', 'b', 'c'], [[1, 'x', null]], ['LONG'])), ['long', 'string', 'string']);
   });
 
   test('truncateUtf8 cuts on character boundaries within the byte budget', () => {
@@ -227,6 +237,24 @@ describe('failed in-view calls', () => {
 });
 
 describe('host capability gating', () => {
+  test('pills need message with text; intent shows without it', async () => {
+    const none = await openView('rows', {}, INPUT, rowsResult());
+    assert.equal(none.doc.querySelectorAll('button.pill').length, 0);
+    assert.equal(none.doc.querySelector('.intent').textContent, 'Why.');
+    for (const [caps, count] of [[{ message: {} }, 0], [{ message: { image: {} } }, 0], [{ message: { text: {} } }, 1]]) {
+      const v = await openView('rows', caps, INPUT, rowsResult());
+      assert.equal(v.doc.querySelectorAll('button.pill').length, count, JSON.stringify(caps));
+    }
+    const all = await openView('rows', { message: { text: {} } }, INPUT, rowsResult());
+    assert.deepEqual([...all.doc.querySelectorAll('button.pill')].map((b) => b.textContent), ['Next step']);
+    all.doc.querySelector('button.pill').click();
+    const msg = all.request('ui/message').params;
+    assert.equal(msg.role, 'user');
+    assert.ok(msg.content[0].text.startsWith('[Follow-up from an OpenSearch view.') && msg.content[0].text.endsWith('Next step'));
+    await all.reply('ui/message', {});
+    assert.match(all.doc.querySelector('.pills').textContent, /Sent\.$/);
+  });
+
   test('model context needs updateModelContext with text', async () => {
     for (const [caps, shown] of [[{}, false], [{ updateModelContext: { image: {} } }, false], [{ updateModelContext: { text: {} } }, true]]) {
       const v = await openView('rows', caps, INPUT, rowsResult());
@@ -479,8 +507,31 @@ describe('filters and stats', () => {
   });
 });
 
+describe('nested objects', () => {
+  const { window: w } = load('rows', { assembled: false });
+
+  test('flattenColumns flattens one level and keeps arrays and deeper objects as values', () => {
+    const rows = [['d1', { id: 'u1', geo: { c: 'US' } }, [1, 2]], ['d2', { id: 'u2' }, null], ['d3', null, []]];
+    const flat = plain(w.flattenColumns(['_id', 'user', 'tags'], rows, null, 100));
+    assert.deepEqual(flat.columns, ['_id', 'user.id', 'user.geo', 'tags']);
+    assert.deepEqual(flat.rows, [['d1', 'u1', { c: 'US' }, [1, 2]], ['d2', 'u2', null, null], ['d3', null, null, []]]);
+    assert.equal(w.flattenColumns(['a', 'b'], [[{ x: 1 }, 'plain'], ['s', 2]], null, 100), null);
+    assert.equal(w.flattenColumns(['user', 'user.id'], [[{ id: 1 }, 2]], null, 100), null);
+    assert.equal(w.flattenColumns(['user'], [[{ a: 1, b: 2, c: 3 }]], null, 2), null);
+    assert.equal(w.flattenColumns(['a'], [[1], [2]], null, 100), null);
+    assert.deepEqual(plain(w.flattenColumns(['s', 'o'], [['x', { k: 1 }]], ['keyword', 'struct'], 100).types), ['keyword', null]);
+  });
+});
+
 describe('keys that shadow Object.prototype', () => {
   const { window: w } = load('rows', { assembled: false });
+  const hostile = '{"constructor":"c1","toString":"t1","valueOf":"v","hasOwnProperty":5,"__proto__":{"x":1},"id":"u1"}';
+
+  test('flattenColumns keeps every key', () => {
+    const flat = plain(w.flattenColumns(['_id', 'user'], [['d1', JSON.parse(hostile)]], null, 100));
+    assert.deepEqual(flat.columns, ['_id', 'user.constructor', 'user.toString', 'user.valueOf', 'user.hasOwnProperty', 'user.__proto__', 'user.id']);
+    assert.deepEqual(flat.rows, [['d1', 'c1', 't1', 'v', 5, { x: 1 }, 'u1']]);
+  });
 
   test('dict lookups ignore inherited names', () => {
     const d = w.dict();
@@ -519,6 +570,50 @@ describe('exports', () => {
     const v = await openView('rows', {}, INPUT, rowsResult({ columns: ['_index', 'n', 'f'], rows: [['logs', 1234567, 0.0004], ['logs', -0, 52.650000000000006]] }));
     assert.equal(columnCells(v.doc, 1)[0], '1,234,567');
     assert.equal(await copied(v, 'button.copy-csv'), '_index,n,f\r\nlogs,1234567,0.0004\r\nlogs,0,52.650000000000006\r\n');
+  });
+});
+
+describe('integers beyond 2^53', () => {
+  const big = ['9007199254740993', '9223372036854775807', '-9223372036854775808'];
+  const rows = [['logs', big[0], 'a'], ['logs', 5, 'b'], ['logs', big[1], 'c'], ['logs', big[2], 'd'], ['logs', null, 'e']];
+  const result = () => rowsResult({ columns: ['_index', 'big', 'k'], rows, meta: { integer_strings: ['big'] } });
+
+  test('shown exactly with separators, right-aligned, raw value in the title', async () => {
+    const v = await openView('rows', {}, INPUT, result());
+    assert.deepEqual(columnCells(v.doc, 1), ['9,007,199,254,740,993', '5', '9,223,372,036,854,775,807', '-9,223,372,036,854,775,808', '']);
+    const td = v.doc.querySelectorAll('tbody tr.row')[0].querySelectorAll('td:not(.select)')[1];
+    assert.ok(td.classList.contains('num'));
+    assert.equal(td.title, big[0]);
+  });
+
+  test('sort numerically with BigInt, nulls last', async () => {
+    const v = await openView('rows', {}, INPUT, result());
+    v.doc.querySelectorAll('thead th:not(.select)')[1].querySelector('button').click();
+    assert.deepEqual(columnCells(v.doc, 2), ['d', 'b', 'a', 'c', 'e']);
+    v.doc.querySelectorAll('thead th:not(.select)')[1].querySelector('button').click();
+    assert.deepEqual(columnCells(v.doc, 2), ['c', 'a', 'b', 'd', 'e']);
+  });
+
+  test('CSV, JSON export, row detail and stats keep every digit', async () => {
+    const v = await openView('rows', {}, INPUT, result());
+    assert.equal(await copied(v, 'button.copy-csv'), `_index,big,k\r\nlogs,${big[0]},a\r\nlogs,5,b\r\nlogs,${big[1]},c\r\nlogs,${big[2]},d\r\nlogs,,e\r\n`);
+    const json = await copied(v, 'button.copy-json');
+    assert.match(json, new RegExp(`"big": ${big[0]},`));
+    assert.match(json, new RegExp(`"big": ${big[2]},`));
+    assert.match(json, /"big": null,/);
+    assert.deepEqual(JSON.parse(json).map((r) => r.k), ['a', 'b', 'c', 'd', 'e']);
+    v.doc.querySelector('tbody tr.row td:not(.select)').click();
+    assert.match(v.doc.querySelector('tr.detail pre').textContent, new RegExp(`"big": ${big[0]},`));
+    const select = v.doc.querySelector('select.stats-column');
+    select.value = 'big'; select.dispatchEvent(new v.window.Event('change'));
+    const stat = (k) => [...v.doc.querySelectorAll('.panel.stats tr')].find((tr) => tr.firstChild.textContent === k).lastChild.textContent;
+    assert.equal(stat('min'), '-9,223,372,036,854,775,808');
+    assert.equal(stat('max'), '9,223,372,036,854,775,807');
+  });
+
+  test('declared numeric types without integer_strings', async () => {
+    const v = await openView('rows', {}, INPUT, rowsResult({ columns: ['name', 'docs'], rows: [['n1', big[0]], ['n2', 3]], meta: { column_types: ['string', 'number'], integer_strings: ['docs'] } }));
+    assert.deepEqual(columnCells(v.doc, 1), ['9,007,199,254,740,993', '3']);
   });
 });
 
@@ -651,6 +746,12 @@ describe('bidi and invisible characters', () => {
     for (const s of ['\u{1F469}\u{1F3FB}\u200d\u2764\ufe0f\u200d\u{1F468}\u{1F3FC}', '\u{1F3F3}\ufe0f\u200d\u{1F308}', '\u{1F9D1}\u{1F3FE}\u200d\u2695\ufe0f']) {
       assert.equal(w.cellText(s), s);
     }
+  });
+  test('intent and suggestions are shown as text', async () => {
+    const v = await openView('rows', { message: { text: {} } }, INPUT, rowsResult({ intent: '<img src=x onerror=alert(1)>', suggestions: ['<b>bold</b>'] }));
+    assert.equal(v.doc.querySelectorAll('img, b').length, 0);
+    assert.equal(v.doc.querySelector('.intent').textContent, '<img src=x onerror=alert(1)>');
+    assert.equal(v.doc.querySelector('button.pill').textContent, '<b>bold</b>');
   });
 });
 
